@@ -123,6 +123,7 @@ static void surface_parent_retry(ANativeActivity *a, ANativeWindow *window, cons
     (void)a; (void)event;
     if (window == g_window) { retry_count++; retried_window = window; }
 }
+static void focus_trace_reset(const char *event, int value) { (void)event; (void)value; }
 ''' + callbacks + '''
 int main(int argc, char **argv) {
     ANativeActivity activity = {0};

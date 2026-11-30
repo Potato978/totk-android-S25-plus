@@ -86,8 +86,13 @@ final class Strings {
     static final String WHEN_STARTS = "when the game starts";
     static final String LOCKED_FRAMEGEN = "Set by frame generation";
     static String latencyConstraint(Settings settings) {
-        return "40".equals(settings.get("frame_rate")) ? "Fixed for 40 fps"
-                : "unlimited".equals(settings.get("frame_rate")) ? "Fixed for Unlimited" : LOCKED_FRAMEGEN;
+        if ("on".equals(settings.get("frame_gen"))) return LOCKED_FRAMEGEN;
+        switch (settings.get("frame_rate")) {
+            case "30": return "Fixed for 30 fps";
+            case "40": return "Fixed for 40 fps";
+            case "unlimited": return "Fixed for Unlimited";
+            default: return LOCKED_FRAMEGEN;
+        }
     }
     static final String NEEDS_UPSCALER = "Needs an upscaler (FSR 1 or Snapdragon GSR)";
     static final String HOLD = "Yes · press ";
@@ -168,14 +173,15 @@ final class Strings {
             case "buttons": return "Which face button is the Switch's A";
             case "audio_latency": return "Low · Balanced · Safe";
             case "game_language": return "Text and voices in the game";
-            case "rumble": return "Vibration strength · Off";
+            case "rumble": return "Off · 25–400 % of the game's signal";
             case "motion": return "Aiming by tilting the device or controller";
             default: return "";
         }
     }
     static String optionText(String key) {
         switch (key) {
-            case "frame_rate": return "How often the game itself updates. 30 fps is what the game was made for. "
+            case "frame_rate": return "How often the game itself updates. 30 fps is what the game was made for; "
+                    + "on Snapdragon 7 Gen 4-class chips, it uses its own clock with fixed presentation timing and latency. "
                     + "40 fps is a middle ground: Smoothest on 120 Hz displays; on 60 Hz it is uneven. "
                     + "The app requests 120 Hz but cannot override your display settings. "
                     + "40, 60 and Unlimited turn frame generation off. 60 fps doubles the work for the processor and GPU; busy areas may drop below it. "
@@ -214,7 +220,8 @@ final class Strings {
             case "game_language": return "The language of the game's text and voices. Device language follows this device's first "
                     + "language when the game has it, and falls back to English otherwise.";
             case "rumble": return "The game's rumble on the controller's motors when it has its own, otherwise on this device's "
-                    + "vibration motor. Off gives the game no rumble at all.";
+                    + "vibration motor. Off gives the game no rumble at all. Above 100 %, the game's rumble signal is amplified "
+                    + "up to the motor's maximum; it cannot exceed the hardware's strength.";
             case "motion": return "The game's motion controls (aiming the bow, some puzzles) from the controller's gyroscope when it "
                     + "has one, otherwise from this device's. The game's own options can still turn motion aiming off.";
             default: return "";
@@ -233,7 +240,7 @@ final class Strings {
                 switch (value) { case "tl": return "Top left"; case "tr": return "Top right"; case "bl": return "Bottom left"; default: return "Bottom right"; }
             case "buttons": return value.equals("xbox") ? "Xbox" : "Nintendo";
             case "game_language": return languageName(value);
-            case "rumble": return value.equals("0") ? "Off" : value + " %";
+            case "rumble": return value.equals("0") ? "Off" : value + " %" + (Integer.parseInt(value) > 100 ? " (amplified)" : "");
             default: return value.isEmpty() ? value : Character.toUpperCase(value.charAt(0)) + value.substring(1);
         }
     }
@@ -511,7 +518,10 @@ final class Strings {
         switch (code == null ? "" : code) {
             case "absolute": case "traversal": return "This dump has file names that point outside its folder, so it was not imported.";
             case "symlink": return "This dump contains links, which a save set never has, so it was not imported.";
-            case "too_many": return "This has more than 500 files, so it is not a TotK save set.";
+            case "too_many": return "This exceeds the limit of " + SaveManager.MAX_FILES + " save files or "
+                    + SaveManager.MAX_ENTRIES + " dump entries" + (detail == null ? "." : ": " + detail);
+            case "path_bytes": return "The relative file names exceed " + SaveManager.MAX_PATH_BYTES
+                    + " bytes (" + (SaveManager.MAX_PATH_BYTES >> 20) + " MiB) for one save set" + (detail == null ? "." : ": " + detail);
             case "too_big": return "This is larger than 128 MB, so it is not a TotK save set.";
             case "huge_file": return "It contains a file far larger than any save file, so it was not imported.";
             case "no_saves": return "No TotK saves found. A save set has slot_00 … slot_05 folders with progress.sav, or option.sav.";
@@ -704,6 +714,9 @@ final class Strings {
 
     static String error(String code) {
         switch (code == null ? "" : code) {
+            case "romfs_integrity": return "The base and update did not combine into the expected data: a dump may differ, "
+                    + "or there may be a problem reading it. Verify or re-dump both files with your dump tool. "
+                    + "Use the original 1.0.0 base and the 1.4.3 update. Share details helps us investigate.";
             case "hash_mismatch": return "A file does not match Tears of the Kingdom 1.4.3. Make sure the dump is complete "
                     + "(all split parts, update applied), then choose it again.";
             case "missing_input": return "Something is missing. Choose every requested file, then resume.";

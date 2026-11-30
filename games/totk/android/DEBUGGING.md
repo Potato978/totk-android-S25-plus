@@ -59,6 +59,61 @@ it does not change the process priority or Android log properties.
 Omit `--dex/--assets` in the low-level APK packer for the Java-free variant (`build_android.py --no-companion`
 selects it, but that script is not part of integration verification).
 
+**Companion wake focus:** the live cover task now survives replacement of its Presentation on the same still-selected
+built-in panel while the owner is resumed. The existing token and 1000 ms uptime deadline survive unchanged; after
+re-show, recovery still requires that exact cover to be positively top-resumed. Owner top-resumed loss is expected
+and may be repaired; loss of the cover's already-observed top-resumed authority to another activity cancels recovery.
+Owner pause/stop, display removal/selection change, close, expiry and task-identity guards still stop it.
+Ordinary 300 ms auto-return decisions and final companion-touch reclaim are unchanged. Capture only a real,
+still-queued ordinary callback removed by our Presentation replacement. After re-show, consume that dropped
+intent once and, if the current lifecycle/top/showing/gesture/breaker guards permit, restore it with a full
+new 300 ms delay (not the original remaining delay). Reusing a window does not restore or postpone a timer.
+A completed/refused attempt is never retried merely because window focus later returns or a display changes.
+Pause, stop, close, top gain and actual display removal clear pending/dropped intent. Restored attempts use
+the same runnable and update the existing successful-return timing/breaker accounting.
+The saved callback is tied to the dismissed display ID: no eligible selection, a failed show, or re-show on
+a different display clears pending/dropped intent. A later display addition cannot revive the old attempt.
+Consuming a cover token cancels pending/dropped ordinary recovery before any move/coalescing decision;
+a successful ordinary move cancels pending cover recovery too. Delayed top-gain acknowledgment therefore
+cannot turn those two paths into two moves for the same recovery intent. Existing hasWindowFocus, task,
+lifecycle, 250 ms coalescing and rapid-return-breaker decisions are not relaxed.
+Exact `TOTK_COMPANION_WAKE_FOCUS=0` plus restart restores the old cover behavior, **not** this ordinary re-queue;
+unset and other values preserve the cover. This is not an unconditional global wake-reclaim policy.
+The startup line `cover wake_focus_preserve=true|false` records the effective policy separately from cover enablement.
+
+**Dual-screen wake routing diagnostic:** exact `TOTK_FOCUS_LOG=1` in `totk.env` enables log-only traces after
+restart; unset, `0` and other values leave them off. It does not front tasks, change window flags, synthesize
+input or change recovery timing. `[TotkCompanion] focus v=1` records owner lifecycle/window/top-resumed state,
+display callback IDs/states, Presentation identity/type/flags, cover recovery token/deadline/authority,
+gestures and automatic-return guards. `focus-cover v=1` records cover bind/top/lifecycle/finish events.
+Both include `uptime_ms` (excludes suspend) and `elapsed_ms` (includes suspend), in canonical `totk.log`.
+`[totk-focus]` records native queue/lifecycle/focus epochs and the first eight keys and eight motions in
+each epoch, including device/source, timestamps and pause/stale gates. The next epoch line reports total
+post-pre-dispatch deliveries from the preceding epoch and a separate pre-dispatch-transfer count.
+No per-frame diagnostic is added. A delivered, non-stale event is not itself proof of a guest-visible action.
+Ordinary re-queue logs `event=ordinary_return_requeued detail=300`; successful task-front requests log
+`event=ordinary_return_moved detail=<taskId>` or `event=cover_token_return_moved detail=<coverToken>`.
+They are log-only `TOTK_FOCUS_LOG=1` records; a request is not itself proof that InputDispatcher changed focus.
+
+Thor retained late wakes on the same previous-main build include one pass (cover recovery `moved`) and one
+failure (display 4/Cocoon focused, cover recovery canceled by `dismiss`, companion still visible). In the latter,
+the game resumes first; successive Presentation dismissals cancel cover starts before the launcher regains
+top-resumed, with no subsequent moveTaskToFront. Full dismissal cancels both cover authority and ordinary queued
+return. Preserving the cover retains its bounded recovery; independently re-queueing ordinary return after re-show
+lets the prior focus-return decision run. In L2 the game input window enters focus at wake +0.303 s and has no
+later leaving event through +0.6–1.0 s; display 4 gains another focused window without removing display 0's focus.
+This supports, but does not directly trace, Java hasWindowFocus being true when the ordinary return should run.
+The exact dismissing callback and near/late timing difference still need device traces. Main-panel taps did not
+recover the failure; native input-window dumps show an empty game touch region even in a passing wake.
+Per-display game window focus alone is not global routing authority. The existing generic automatic-return policy's
+interaction with deliberate second-panel app focus is separate and unchanged by this repair.
+For a diagnostic run retain these traces alongside timestamped read-only `dumpsys input`, `window`,
+`activity activities`, display/power snapshots and Android activity event logs across power sleep/wake.
+Correlate callbacks before `presentation_dismiss_request`/`presentation_framework_dismiss`, cover authority,
+the final `presentation_shown`, `owner_top_resumed`, `return_check` and actual native deliveries. If display
+0 remains window-focused but owner `top` stays true while InputDispatcher selects 4, that is an observable
+authority mismatch, not permission to bypass focus guards. Record deliberate second-panel focus as a control.
+
 **Round-ten status (historical, superseded for frame lag):** SGSR and automatic 60/30 selection are optional;
 frame generation is separately optional and refuses automatic selection or real-60 mode. Development builds
 default to the full top-right overlay; use `TOTK_OVERLAY=off` for matching instrumentation-off A/B runs, or

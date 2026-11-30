@@ -1,8 +1,8 @@
 """Main-branch defect regressions: execute production C slices without game data.
 
-Only unresolved pacing policy E remains an expected failure. Compilation and probe
-execution fail normally. Vulkan entry points are deterministic lifetime/allocation
-observers, not evidence of GPU synchronization, pixels or shipped scene frequency.
+The storage, allocation, descriptor and pacing assertions are ordinary regressions.
+Compilation and probe execution fail normally. Vulkan entry points are deterministic
+lifetime/allocation observers, not evidence of GPU synchronization, pixels or shipped scene frequency.
 """
 import json
 import os
@@ -324,6 +324,8 @@ def resource_probe(resources=None, pools=None, scenarios=RESOURCE_SCENARIOS):
     code += RESOURCE_AFTER_TYPES
     code += section(resources, 'typedef struct { VkImage img; vk_alloc mem; view_ent *views;', '/* The game finalises textures')
     code += function(resources, 'retire_bview')
+    if 'static void shared_image_idle(' in resources:
+        code += function(resources, 'shared_image_idle')
     for name in ('vk_res_buffer_released', 'stor_key_of', 'tex_mirrored', 'image_layers',
                  'img_create_ex', 'img_create', 'tex_drop_locked', 'tex_get_inner', 'vk_tex_get',
                  'vk_tex_pool_gone', 'tbuf_by_id'):
@@ -402,6 +404,7 @@ enum { MFX_OFF,MFX_HALF,MFX_30,MFX_MAX };
 #define UNCAPPED_HZ 120
 typedef struct { int interval; } win_t;
 static int g_uncapped,g_paced_hz,g_hz=-1,g_display_mode;
+static int g_use_guest_ticks;
 static unsigned g_fps_auto_ticks;
 static int display_pace_on,present_slots_on=1,acquire_clock_on_flag,display_pace_ready=1;
 static pthread_mutex_t display_mu=PTHREAD_MUTEX_INITIALIZER;
@@ -510,14 +513,9 @@ class MainDefectReproductions(unittest.TestCase):
         self.assertEqual(self.observed['arena-view'],
                          {'destroy_with_view': 0, 'same_view': 0, 'resolves': 2})
 
-    # B remains conditional/open: see .scratch/perf/main-defects/fix/review-r1.md,
-    # review-r2.md, review-2nd.md and review-r3.md. Do not reintroduce their
-    # storage/image invalidation changes as part of the exact-buffer A fix.
-    @unittest.expectedFailure
     def test_b_finalized_storage_with_texture_ref_has_new_identity(self):
         self.assertEqual(self.observed['storage-ref']['same_image'], 0)
 
-    @unittest.expectedFailure
     def test_b_pool_gone_detaches_writeback_pinned_identity(self):
         self.assertEqual(self.observed['storage-wbref']['same_image'], 0)
 
@@ -543,8 +541,6 @@ class MainDefectReproductions(unittest.TestCase):
     def test_d_new_serial_control_can_allocate_after_failure(self):
         self.assertEqual(self.observed['retry-recreated'], {'available': 1, 'allocations': 2})
 
-    # E awaits a maintainer decision; this split does not change pacing.
-    @unittest.expectedFailure
     def test_e_default_shipping30_retains_guest60_units_on_120hz(self):
         self.assertEqual(self.observed['default']['slots'], 4)
         self.assertAlmostEqual(self.observed['default']['period_ns'], 1000000000 / 30, delta=4)

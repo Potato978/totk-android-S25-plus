@@ -167,6 +167,26 @@ URIs and absolute paths are scrubbed.
 Metadata includes the result JSON, app version/code/commit, device/Android/SoC, route, destination kind and free
 bytes, plus each input's direct-path/provider-authority access, extension and size only.
 
+For a complete explicit IVFC failure after a normal zero-status hactool exit, setup reports `romfs_integrity`
+and names the failing level(s), instead of treating a failed data check as an unexpected internal error (#29).
+The menu explains that the base/update did not combine into the expected data, without blaming either file:
+verify or re-dump both with the dump tool, using the original 1.0.0 base and 1.4.3 update, then Share details.
+Nonzero exits, crashes, other tool/read errors, missing or contradictory verdicts retain their existing classifications;
+pending writer/fsync failures and cancellation take precedence over an integrity-only diagnosis, including a partial
+final output buffer. Fixed-key/NPDM and properly ACID-scoped signature exceptions remain exceptions.
+All six GOOD levels, exact merged size and the pinned SHA-256 remain mandatory for acceptance.
+The result JSON's `romfsVerification` contains `ivfcGood` / `ivfcFailed` level arrays, observed `mergedBytes`,
+pinned `expectedBytes`, and base/update `programBytes` plus `sections` (`index`, byte `offset` and `bytes`).
+No diagnostic fingerprint is computed: whole-header identities could depend on rights IDs, encrypted key areas
+or signatures. Geometry reads only each section descriptor's start/end media offsets
+`[0x240 + 16*i, 0x248 + 16*i)` for i=0..3, already validated against the Program NCA size.
+Those integers describe file layout, not rights, encryption keys or tickets; offsets/counts are converted from
+512-byte media units to bytes. No other header fields are exposed or hashed. All metadata and log values retain
+blanket long-hex redaction; there is no grouping bypass. This adds no hactool behavior or full-file read.
+The pinned reader returns a failed level without a first failing block offset; this diagnosis does not patch its
+hash-reading loop. Host coverage uses synthetic containers and controlled subprocess outcomes, not a real Thor merge.
+
+
 ### Supplying your own launcher image
 
 Add `--launcher-icon /absolute/path/outside/repo/logo.png` to `build_android.py ... --apk` (also supported with
@@ -1289,7 +1309,7 @@ Host-only does not certify gralloc, SurfaceFlinger, game-image quality or perfor
 | `TOTK_POST_SCALE=sgsr` / `fsr`, `TOTK_POST_SHARPNESS=0.2`, `TOTK_POST_SGSR_SHARPNESS=2` | Existing whole-canvas alternatives, Duo device-tested; bypassed for effective native UI. Scene SGSR shares the SGSR controls without filtering UI. |
 | `TOTK_POST_SGSR_EDGE_THRESHOLD`, `TOTK_POST_SGSR_EDGE_DIRECTION=1`, `TOTK_POST_AA=smaa` / `off` | Existing opt-in filter/control variants; host pixel coverage, no separate integrated device qualification. |
 | `TOTK_OVERLAY=off` / `fps` / `full`, `TOTK_OVERLAY_POS=tl` / `tr` / `bl` / `br`, `TOTK_OVERLAY_POWER=1` | Compact fixed-layout FPS/resolution/mode and active-FG telemetry; power/temperature opt-in, default off. Release off, development full; host pixels/timings, no inferred device benefit. |
-| `TOTK_MAP_WARN=1` | Experimental, default off: five-second background process-map warning, including with the performance overlay off. Logs at 80%, notice at 88%, clears below 84%; warning only, not a map-growth fix. See [Process map-limit warning](#process-map-limit-warning-experimental-default-off). |
+| `TOTK_MAP_WARN=0` | Default on when unset (mode `1`): best-effort adaptive background map warning (60/20/5-second bands). Reduces this warning's own scan overhead, not mapping growth. Logs at 80%, notice at 88%, clears below 84%; can be late and does not prevent the map-limit abort. `0` starts no sampler for this feature; diagnostic `2` / TEST-ONLY `3` remain opt-in. See [Process map-limit warning](#process-map-limit-warning-default-on). |
 | `TOTK_FRAMEGEN_DIAG=1`, `TOTK_PRESENT_CADENCE_TRACE=1`, `TOTK_FRAME_TIMELINE=1` | Qualification-only diagnostics; Thor/Odin evidence, trace measurably perturbs Thor. Slot-exhaustion snapshots require DIAG. Never use a traced arm as ordinary-play timing. |
 | `TOTK_FRAMEGEN_WRITER_DIAG=1`, `TOTK_FRAMEGEN_UNCERTIFIED_PLANE=1`, `TOTK_FRAMEGEN_UNKNOWN_PERCENT`, `TOTK_FRAMEGEN_DUMP=<frame>`, `TOTK_VK_PASS_PROFILE`, `TOTK_VK_PASS_DUMP`, `TOTK_INPUT_FILE` | Diagnostic or experimental proof controls, off by default except the unchanged35% unknown-depth ceiling; host coverage, no new device-safe/performance qualification. Uncertified plane is explicitly not a geometric proof; changing the coverage ceiling is not a quality guarantee. |
 | `TOTK_FRAMEGEN_BACKPRESSURE=0` | Diagnostic-only unsafe async control; not a play recommendation. |
@@ -1461,15 +1481,102 @@ Repeat with `TOTK_XLATE_ONDEVICE=0` and without the packaged binary: both must p
 Device measurements are not implied by the host test, and no on-device draw, timing, CPU or RSS result is claimed
 without that run.
 
-## Process map-limit warning (experimental, default off)
+## Process map-limit warning (default on)
 
-`TOTK_MAP_WARN=1` starts process-map counting on the existing nice+10 `totk-vmascan` worker,
-independently of `TOTK_FRAME_LAG`. The first sample is about five seconds after startup; subsequent
-samples are spaced by about five seconds plus scan time. The game/render/present threads and signal
-handlers do not scan for this feature. Warning-only scans take no pool, runtime or tracker locks.
-The existing opt-in lag budget/classification paths retain their locks and policy.
-With the switch absent or not exactly `1`, `2` or `3`, this feature starts no worker, adds no scans and displays
-no notice; presentation checks one cached enable flag.
+Unset `TOTK_MAP_WARN` or exact `1` enables process-map counting on the existing
+`totk-vmascan` worker, independently of `TOTK_FRAME_LAG`. It starts lazily when the game's Vulkan
+overlay/presenter is first used, not when the native library is loaded or the frame origin is published.
+The separate `:setup` process does not link this sampler. The first warning evaluation is about five
+seconds after worker startup. Subsequent warning-only scans are adaptive: **60 s below 40%**, **20 s
+from 40% to 60%**, **5 s at/above 60%**, plus traversal/scheduling time. De-escalation requires below
+37% / 55%, respectively. A **15,000-row headroom guard** can also select 5 s earlier on smaller map
+limits. This is the largest load increase observed, **not** an upper bound on future growth.
+The guard has its own hysteresis: once active, release requires a count strictly below its entry
+boundary minus `ceil(3% of the current limit)`, then ordinary band hysteresis still applies.
+At limit 32,768 it enters at 13,836 rows and holds across 13,835/13,836 oscillation, releasing
+below 12,852. If entry is nonpositive, or the strict release has no valid positive count (release
+boundary <=1), select fast **even from a fresh inactive guard**, not only after prior activation.
+Thus limit 17,647/count 500 is always fast; the ordinary 65,530 bands are unchanged.
+The helper selects fast for an unknown/zero limit. Production preserves its existing unreadable-limit
+fallback of 65,530, so a readable low count can still select slow against that assumption; it is not
+proof of the real limit. No extra startup read or producer-path work is added.
+Unknown counts and an active notice use 5 s. A newly sampled increase **over 2,048 rows** holds 5 s
+for at least 10 s; reused samples do not renew that hold.
+
+Each evaluation reuses the worker's completed sample when at most five seconds old and not invalidated
+by a later pool-lifetime change, including a just-completed lag/classification scan. Otherwise it requests
+a new traversal. The worker also polls the existing dirty-pool lifetime epoch every 5 s; a change brings
+the warning evaluation forward and holds fast cadence for 10 s. No new producer callback, counter,
+syscall, lock or scan is added to game/render/present/fault paths. Warning-only traversals take no pool,
+runtime or tracker locks. Lag/classification scheduling, budget freshness and deadlines are unchanged.
+With quiet pool lifetimes below 40%, expect about one warning traversal per minute after startup/holds.
+At roughly 45% (the Thor standing case), the conservative medium band instead means about three per
+minute; near 60% it is about twelve. Activity and jumps can increase these counts.
+A recent count is not sufficient: the warning compares the sample's **pre-traversal** pool epoch
+with the live epoch at every evaluation, independently of the five-second activity probe.
+Accepted dirty-range registration (including reuse of a dead tracker slot) and removal advance
+this epoch even while standing; a balanced destroy/create can leave live-pool totals unchanged.
+Thus `activity=0` means no probe event in this worker iteration, not no pool change. A change
+during a lag traversal can require a warning traversal even in that same iteration. This conservative
+invalidation is intentional; ordinary page writes/protection generations do not invalidate the count.
+With no completed worker sample (including before the first scheduled lag scan), a sample older
+than five seconds, or a clock earlier than its completion, the warning also scans. The synchronous
+lag startup/budget refresh does not populate this worker-owned cache. A completed zero/unreadable
+count is unknown, not a separate invalid-sample flag: it can still be reused when age and epoch match.
+Jump/reserve/notice holds, activity hints and forced-band/mode-3 controls can advance evaluation or
+select its cadence, but do not independently reject an age- and epoch-current sample.
+One `[map-warn] started mode=1 period_ms=5000 log=80 notice=88 clear=84; warning only, does not prevent the system from closing the game at the map limit`
+line records the ordinary default startup.
+Here startup `period_ms=5000` is the initial evaluation/freshness/probe period, not the standing
+adaptive cadence; diagnostic `cadence_ms` records the interval currently selected.
+
+This **reduces the warning's own overhead**; it is **not a mapping-growth fix**. The warning remains
+best-effort and can be late. The native host does not register the existing load-screen callback;
+the epoch hint misses pool reuse and driver/allocator-side growth. A >2,048-row jump is known only
+after sampling, not when it happens. Without a usable hint, the nominal unobserved intervals are
+**60 / 20 / 5 s** for the three bands, **plus scan duration and OS scheduling delay**. Ordinary
+scheduling supplies no hard wall-clock maximum. An epoch hint is checked on the next five-second probe.
+
+For limit **65,530** and notice boundary **57,667**, starting at each band's highest last-observed
+pre-notice count, the following net growth can reach 88% before the next timed observation:
+
+| Band | Last count | Rows to 88% | Nominal interval | Rows / interval-second |
+| --- | --- | --- | --- | --- |
+| Slow (<40%) | 26,211 | 31,456 | 60 s | 524.27 |
+| Medium (<60%) | 39,317 | 18,350 | 20 s | 917.50 |
+| Fast (just below 88%) | 57,666 | 1 | 5 s | 0.20 |
+
+These are **assumptions needed to avoid crossing unseen**, not measured growth-rate ceilings; a burst
+can arrive immediately after a sample. The observed one-load increases were about 15,000 rows on Odin
+and 6,000–10,000 on Thor. Two 15,000-row loads fit below 88% from the slow upper edge at this limit;
+a third partial load can cross within one slow interval. Multiple loads can also cross the medium
+interval, and the fast band can already be only one row below the notice. The 15,000-row guard keeps
+one observed-size load of headroom for non-fast sampling on smaller limits, not arbitrary/repeated
+growth. Hidden limits use the existing 65,530 assumption, which is itself uncertain. If rows grow
+faster than these assumptions, the warning can be late or the process can abort first. No abort
+prevention, timely-save guarantee or new scheduler bound is promised.
+
+Warning-only creation explicitly requests absolute nice **at least +10** (retaining a lower-priority
+inherited value), not relative `nice(10)`. It restores the launch cpuset captured before guest pinning,
+excludes GAME plus explicit WALK/RECW pins when spare CPUs exist, and reuses the background-capacity
+selector to prefer a genuinely slower tier. Without spare CPUs/topology or when the OS refuses placement,
+it cannot promise isolation. One `[vma-schedule]` record reports requested and kernel-read-back nice,
+affinity, creator policy and errors; this is not a zero-interference guarantee.
+
+**Lag-created workers keep their existing scheduling:** inherited affinity and relative `nice(10)`,
+not the warning-only spare-core policy. Lag establishes an admission budget synchronously before pool
+registration; subsequent scans refresh that budget and detect non-tracker map growth. Their configured
+period remains `TOTK_VMA_SCAN_MS` (1–30 s, default 10 s), plus scan/scheduling delay. There is no hard
+wall-clock freshness bound from the ordinary OS scheduler. To avoid introducing new starvation risk,
+this change does not demote or move a lag-created worker; no timely-scan guarantee is newly claimed.
+Lag is enabled before presenter startup in the supported launch lifecycle.
+Classification-only creation with `TOTK_MAP_WARN=0` also retains its old scheduling; the new normalization
+belongs only to warning-only creation, not to an independently requested diagnostic worker.
+
+Set `TOTK_MAP_WARN=0` in `totk.env` and restart to disable it entirely: no worker starts for this
+feature, no warning scans or log lines are added, and no notice is displayed. Other explicit values
+except exact `1`, `2` or `3` also remain disabled. Independently enabled lag/classification work may
+still use the shared sampler. This is not a menu option; the menu writes no override to `settings.env`.
 
 At **80%** of `vm.max_map_count`, log once. At **88%**, show a persistent small notice in the
 configured overlay corner (top-right by default), even with `TOTK_OVERLAY=off`:
@@ -1482,9 +1589,9 @@ SAVE AND RESTART GAME SOON
 The notice clears strictly below **84%**. Each threshold logs once per process, not every scan or
 re-crossing. An unreadable/zero maps count clears the notice and logs its unavailability once; a later
 valid sample resumes evaluation. If the kernel limit is unreadable, assume **65,530** (as on the
-Android 13 Thor). Samples are approximate and can miss a fast rise between scans. This is not a fix
-for map growth and cannot guarantee enough time to save. It never changes mappings, protections,
-tracker admission or game state.
+Android 13 Thor). Samples are approximate and can miss a fast rise between scans. This warns only:
+it **does not prevent the map-limit abort**, fix map growth or guarantee enough time to save.
+It never changes mappings, protections, tracker admission or game state.
 
 Startup-only test controls (integer percentages **1..100**):
 
@@ -1496,32 +1603,60 @@ Startup-only test controls (integer percentages **1..100**):
 
 Require `LOG <= CLEAR < NOTICE`; invalid ordering restores all defaults, and invalid individual
 values restore that value's default with a diagnostic. `TOTK_VMA_SCAN_MS` still governs the existing
-lag/classification work, not the warning's independent five-second deadline.
+lag/classification work, not the warning's adaptive deadline.
 
 ### Scan attribution (`TOTK_MAP_WARN=2`, diagnostic only)
 
-`2` keeps `1`'s warning thresholds, sampling cadence and policy, and adds one fixed-format, bounded
-`[map-warn-scan]` line per completed worker traversal, written only by `totk-vmascan`:
-`start_ns`, `duration_us`, `rows`, `frame_origin_ns`, `warn`, `notice`, `test_phase`, `log`, `show`, `clear`.
+`2` keeps `1`'s warning thresholds, evaluation cadence and policy, and adds one fixed-format, bounded
+`[map-warn-scan]` line per completed worker traversal or reuse-only warning evaluation, written only by
+`totk-vmascan`: `start_ns`, `duration_us`, `rows`, `frame_origin_ns`, `warn`, `notice`, `test_phase`,
+`log`, `show`, `clear`, `scanned`, `warning_scans`, `warning_reuses`, `cadence_ms`, `jump_rows`,
+`activity`, `activity_events`, `forced_band`, `lag_scan`, `reason`, `cached_epoch`, `check_epoch`,
+`probe_epoch`, `sample_age_ns`.
 `start_ns` is absolute `CLOCK_MONOTONIC` nanoseconds, the same clock as ordinary native frame
 reports; `frame_origin_ns` is their existing process origin (`g_t0_ns`). Convert to ordinary elapsed
 seconds with `(start_ns - frame_origin_ns) / 1e9`. Zero origin means unavailable in a graphics-only
 host, not a valid conversion anchor. Duration is truncated to whole microseconds and covers traversal
-and sysctl read (plus existing lag/classification work if reused), excluding warning/logging, telemetry
-and sleep. `rows=0` denotes an unknown count.
+and sysctl read (plus existing lag/classification work), excluding warning/logging, telemetry and sleep.
+`scanned=0` denotes a reuse-only evaluation, with zero duration: it must not be counted as a traversal
+or correlated with long frames as one. `rows=0` denotes an unknown count. `warning_scans` counts
+cumulative traversals requested solely by the warning; `warning_reuses` counts warning evaluations
+using a fresh completed sample instead, including a lag scan completed in the same worker iteration.
+`cadence_ms` is the currently selected next interval (60,000 / 20,000 / 5,000); `jump_rows` is the
+new-sample increase when over 2,048, otherwise zero. `activity=1` identifies a coalesced pool-epoch
+probe event, with cumulative `activity_events`; it is not a decoded area-arrival count.
+`reason` records the exact cache decision: `lag` means no warning evaluation, `reuse` means all
+reuse checks passed, and `no_sample`, `clock`, `stale`, `epoch` identify the first failed check,
+in that order. `lag_scan=1` marks a lag/classification traversal in this iteration; if `reason=epoch`
+also advances `warning_scans`, two traversals occurred (the existing scan statistics count worker
+iterations, not this rare second traversal). `cached_epoch` belongs to the sample considered for
+reuse, **before** any replacement warning traversal (after lag traversal if present).
+`check_epoch` is the exact live epoch read by the reuse predicate, not a later logging-time read;
+it is zero/not checked for `lag`, `no_sample`, `clock`, `stale`. `probe_epoch` is the last epoch
+seen by the separate activity probe. `sample_age_ns` is the considered sample's age at evaluation,
+or `18446744073709551615` when no sample exists, time is reversed, or no warning was evaluated.
+An epoch can change after the comparison and before/while the replacement scan completes; the
+next evaluation checks again. These fields add no producer work or extra epoch reads.
 
-With lag/classification off this is at most one line per five-second warning scan (about 0.2 Hz).
+With lag/classification off and no activity, this is one line per adaptive warning scan.
 Existing independently requested lag/classification scans also get a line; their unchanged minimum
-period is one second. No per-row or per-frame logging is added. `warn=1` marks a warning-policy sample.
-`1` remains quiet except its one-shot threshold/read-failure logs; neither `1` nor off adds trace reads.
+period is one second. No per-row or per-frame logging is added. `warn=1` marks a warning-policy evaluation.
+`1` remains quiet except its once-only startup and threshold/read-failure logs; neither `1` nor off adds trace logging.
 Use `2`, not `3`, for standing performance attribution. Logging itself can perturb timing. Match real
 scan intervals, not modulo-five-second phases or log-delivery timestamps; ordinary long-frame rows
 are delayed/rounded sparse observations, and window maxima have no within-window event timestamp.
 
+**TEST ONLY**, with exact `TOTK_MAP_WARN=2`, set `TOTK_MAP_WARN_TEST_BAND=slow`, `medium` or `fast`
+to select 60/20/5 s for safe low-occupancy band checks without changing counts or warning thresholds.
+Invalid values log once and retain adaptation; modes 1/3 ignore this control. An active notice still
+requires fast cadence, and a pool-activity probe can still bring an evaluation forward. `forced_band`
+is 1/2/3 for these controls, zero for ordinary adaptation. Do not force slow sampling near the real
+limit or use forced-band runs for ordinary acceptance. Remove this override and restart after testing.
+
 ### Same-process clear check (`TOTK_MAP_WARN=3`, TEST ONLY)
 
 `3` includes per-scan tracing and deliberately replaces **all three percentage overrides** with this
-fixed sequence on the ordinary five-second warning samples, preserving actual counts and policy state:
+fixed sequence at a fixed five-second cadence (not the adaptive bands), preserving actual counts and policy state:
 
 | Warning sample | Log / notice / clear percentages | Expected notice with a stable count between 3% and 99% |
 | --- | --- | --- |
@@ -1535,7 +1670,7 @@ No maps are added/removed, no protections are changed, no count is fabricated, a
 forced. This verifies the real policy-to-overlay hold/clear path after **test threshold changes**;
 it does not prove that real map growth reverses or that a count crossed the production 84% boundary.
 Do not use `3` for ordinary play: its final thresholds intentionally suppress the normal 88% warning.
-Restart with `1` (remove percentage overrides) for the ordinary opt-in warning, or unset it to disable.
+Restart with the switch unset or `1` (remove percentage overrides) for the ordinary warning; use `0` to disable.
 
 The original Thor check observed the notice and default-off behavior, but did not observe a natural
 clear and could not attribute long frames to individual scans. These diagnostic modes enable those
@@ -1546,7 +1681,7 @@ For safe Thor display verification, use `TOTK_MAP_WARN=1` and percentages `1` / 
 worker sample: the notice should appear once the ordinary process count exceeds 3% of the limit.
 Do not create extra mappings or travel repeatedly toward the real limit. Verify that saving and menu
 input remain usable, and that the notice persists through area/menu transitions and overlay toggles.
-Restart with the switch off: no notice. Remove the three test overrides before ordinary use.
+Restart with `TOTK_MAP_WARN=0`: no notice or map-warn startup line. Remove the three test overrides before ordinary use.
 Host policy/sampler/font-raster checks do not verify Android pixels, Thor scan cost, saving headroom
 or crash prevention.
 
@@ -2091,14 +2226,21 @@ needs `su`). The folder holds what the adb-shell folder holds:
 | `driver.so` | the custom Vulkan driver (a Turnip build), picked as an AdrenoTools `.zip` or a 64-bit ARM `.so`. It's copied into the app's private folder at each start, because files on shared storage cannot be loaded as code. Without it, the bundled Turnip driver is used. |
 | `user-data/` | saves to import: on the first start (no private saves yet) they're copied into the app's private storage, where the game keeps its saves from then on. `install_app.sh saves` copies those to the computer. |
 | `totk.env` | options, one `NAME=value` per line (`#` comments), e.g. `TOTK_VK_SHOT=300` or `TOTK_FACE_BUTTONS=position`. Read after the launcher menu's `settings.env` (app-private `files/settings.env`, written by the menu; only the menu's own option keys are accepted there, others are logged and ignored), so a line here overrides the menu. |
-| `totk.log` | the log of the last start (`install_app.sh log`) |
+| `totk.log` | the current launch and up to nine prior launches (`install_app.sh log`) |
 | `totk.ctl` | live switches for in-session A/B runs (below), atomically replaced with each new batch by `tools/bench/live.sh`; startup contents are skipped |
 
 ### Diagnostics: logcat copy, crash reports and the stall watchdog
 
-- **`TOTK_LOGCAT`** (default off; only `1` opts in). `totk.log` stays the primary log (written directly, so a sudden end
-  loses nothing). Normally there is no mirror thread, watch, polling or logcat write. When opted in, a thread at nice 10
-  (on the slower CPUs when sysfs shows them) copies its complete lines to logcat with
+- Each launch adds a timestamp and PID to `totk.log` in the already-selected game-data folder
+  (not necessarily app-private storage), alongside `totk.log.lock` and temporary `totk.log.tmp`.
+  At the next launch, up to nine old entries retain about 512 KiB each: the first 64 KiB and tail,
+  with middle sections deliberately discarded. The live launch is unbounded. Failed compaction
+  preserves/appends the original log with a warning, so the old-history budget can also be exceeded.
+  Benchmark tools read the latest entry; external runners must delimit it at the last line beginning
+  `[totk-log] ===== Launch ` before checking readiness, faults or frame/shader counts.
+- **`TOTK_LOGCAT`** (default off; only `1` opts in). `totk.log` stays the primary log and receives output
+  directly even during a sudden exit. When opted in, a thread at nice 10 (on the slower CPUs when sysfs
+  shows them) copies complete lines from the current launch to logcat with
   tag `totk`: FATAL, CRASH or "device lost" as errors, red messages (`【红】`, `[RED]`) as warnings, the rest as info;
   lines over 1000 bytes are cut and marked ` [...]`. It sleeps on an inotify watch of the file (20 ms polling only
   without inotify), so an idle log costs no wakeup (`tests/test_log_mirror.py` measures it). The log's
@@ -2289,6 +2431,11 @@ is safe, and adding its row here. Each switch's per-300 report shows the value i
   the focusable, controller-dismissable notice says:
   “Android closed the previous game session to free memory. Load a saved game; progress since the last save may be lost.”
   A matched abnormal/unknown platform reason says: “The previous session ended unexpectedly.”
+  On the direct-game/title path, the startup indicator is dismissed after the first real compositor
+  handoff before a modal can appear: an already pending update prompt comes first, then this notice.
+  Pause/resume does not resurrect a completed indicator or repeat an acknowledged notice. Native
+  session-token recording still begins at successful game-thread creation, not at indicator dismissal;
+  the Settings hold and foreground refresh preference retain their independent lifecycle.
   This diagnoses loss; it does not restore unsaved progress or certify saves. Normal self-exit, user stop,
   accepted save-safe Close and package update/reinstall show no notice. Missing, rotated-away or ambiguous
   history, missing summary tokens, and cleared/corrupt stored state show **no notice**, not a guessed warning.
@@ -2360,6 +2507,46 @@ is safe, and adding its row here. Each switch's per-300 report shows the value i
   of dropping queued video as late. `[movie] resume` reports the applied shift, next PTS and cumulative dropped
   frames. Guest/host monotonic clocks themselves continue; the existing realtime frame-step producer rejects
   intervals over 250 ms and resets its five-frame history rather than feeding the background interval into physics.
+  The game's own display also supplies an independent sleep facet (#9), even when Android leaves the
+  activity resumed. `GameDisplaySleep` observes `DisplayManager` on the UI thread from creation (after
+  native loading) through destruction. OFF, DOZE, DOZE_SUSPEND and ON_SUSPEND pause after 250 ms stable;
+  ON and VR wake after the same debounce. UNKNOWN cancels a pending change and retains a confirmed state
+  only on the same valid owner. Configuration, resume, decor layout/reattachment and display callbacks
+  resample the current owner and re-key debounce by display ID. Removal or an UNKNOWN new owner clears
+  stale authority from the previous panel. Refresh notifications do not postpone a pending stable state.
+  Lifecycle, single-display focus and display sleep are ORed: only clearing all three resumes.
+  Sleep withdraws the Java refresh preference and pauses feedback/startup UI; wake restores them only
+  while resumed. It requests the same asynchronous save-mirror flush as stop, once per sleep/stop
+  interval, and enqueues session background metadata. The save watcher keeps late committed generations
+  urgent until gameplay resumes (busy retries still wait); unchanged generations are not copied twice.
+  Pending saves may still finish. This is not an autosave or process-survival guarantee.
+  Global SCREEN_OFF/SCREEN_ON broadcasts and `PowerManager.isInteractive()` describe global power/
+  interaction, not which panel hosts gameplay. They deliberately do not override an ON game display
+  on a dual-screen handheld. Turning off only the companion panel does not pause gameplay; companion
+  Presentation/cover lifecycle and focus recovery are unchanged. A built-in owner temporarily bypasses
+  this facet if a currently ON, valid, public external display is advertised in DISPLAY_CATEGORY_PRESENTATION.
+  The built-in primary display and companion pair are excluded using the existing DisplayClass product
+  metadata/PNP policy. An external owner always follows its own state, even with other outputs connected.
+  Android exposes candidate displays, not whether they actually show/mirror this game: this conservative
+  rule also bypasses for an unrelated awake public virtual/external output. Private, off, suspended and
+  unadvertised outputs do not qualify; hidden vendor mirrors cannot be detected, and misleading/missing
+  product metadata can misclassify a panel; a metadata-less default owner is presumed internal, whereas
+  explicit external product info wins. An explicitly external default output can qualify for another
+  built-in owner; an available external output also clears a confirmed same-owner sleep during UNKNOWN.
+  Exact `TOTK_PAUSE_ON_DISPLAY_OFF=0` in `totk.env`, then restart, disables only the display facet
+  (no observer registration); unset/other values keep it on. The startup
+  log records the raw request, enabled state and external-output rule. See developer settings.
+  Effective decisions are also logged once per owner/output/reason change as `[totk-app] display-sleep
+  decision=... owner=... external=... facet-paused=... game-paused=...` in the native log.
+  Connection alone or VR does not qualify an output; sleeping/unplugging the last ON candidate lets an
+  OFF owner's pause apply after debounce. An idle external output still reporting ON may still bypass;
+  this is now explicitly logged, not proof of actual mirrored content.
+  Vendor sleep reporting neither lifecycle pause nor an off/dozing game display is not covered. No new
+  wake lock, service, importance binding or permission is added. Charging/ADB `stayon` may prevent automatic
+  display sleep; a real power-key display-state transition still decides. KEEP_SCREEN_ON is only a window
+  idle-timeout request.
+  Pausing retains the game in memory; Android can still kill it. Save flush never blocks the UI, and
+  existing ordinary-pause clock, frame-step reset and audio pause/flush/prefill paths are reused unchanged.
 - **Save signals.** `fs_host.c` creates `<private>/state/save-busy` on the first change to save data and, on the
   `Commit` that completes it with every fsync successful, removes it and rewrites `state/save-generation` (counter,
   tmp+rename). The game-process `SaveMirror.Watcher` polls it (1 s), waits 3 s and for `save-busy` to be gone, then
@@ -4115,10 +4302,49 @@ moving-picture quality. Host emulation/graph identity cannot establish those res
 
 ## Frame rate
 
-The app runs the game's shipping frame controller: a steady 30 fps (`TOTK_FPS60=0` by default). The 60 FPS patch the
-Mac build uses lets the controller drop to one display tick whenever a frame's work fits it; a handheld that can't hold
-60 then only renders a few surplus frames. On the AYN Thor that was 31.8 fps at 4.94 W against 30.0 fps at 4.81 W.
-`TOTK_FPS60=1` in `totk.env` turns the patch on.
+Without menu settings, the runtime defaults to the game's shipping 30 fps controller (`TOTK_FPS60=0`). The menu's
+native **30 fps** choice uses an own-clock producer **only on the Duo's Snapdragon 7 Gen 4 class**
+(`CQ7790S`, `CQ7790M`, `SM7750`), with frame generation off. Thor (8 Gen 2), 8 Elite and unknown SoCs retain
+main's exact 30 fps bytes and selectable latency. There is no new preference, preset or device recommendation.
+This is not the separate 60 fps landing policy.
+
+The Duo-class native30 block is exactly:
+
+```ini
+TOTK_FPS60=1
+TOTK_REALTIME=1
+TOTK_UNCAPPED=1
+TOTK_UNCAPPED_HZ=30
+TOTK_UNCAPPED_INTERVAL=1
+TOTK_ACQUIRE_CLOCK=0
+TOTK_PACE=0
+TOTK_FPS_AUTO=0
+TOTK_PRESENT_SLOTS=1
+TOTK_ACQUIRE_SLACK=0
+```
+
+Here FPS60 only admits the existing own-clock path: one producer tick is **33.3 ms**, not one 16.7 ms panel refresh.
+It overrides the game's ordinary interval-2/interval-3 choices with one own-clock tick, removing the controller's
+interval-3 (~50 ms) holds without raising the 30 fps cap. Fixed present slots map that requested 33.3 ms duration
+to two refreshes on a 60 Hz display, limiting producer/panel phase slips. They do not guarantee deadlines or
+panel scanout. Realtime preserves normal game speed; scripted-camera safety remains in force. Acquire-clock,
+adaptive fps and competing pacing are off. Latency is locked with **Fixed for 30 fps**, and generic FPS60=0 and
+selectable-latency lines are not also emitted. The stored latency choice returns at a selectable rate.
+Frame generation retains its separate locked real30 block unchanged; 40/60/Unlimited transitions remove and
+restore this block rather than accumulating settings. Explicit developer `totk.env` overrides still win.
+
+**Evidence:** the Duo's Light30 Hateno restart quartet on published 1.1.0 reduced >50 ms frames per 300-frame
+window from **3.05 to 0.12**, p95 from **49.9 to 39.3 ms**, and p99 from **55.5 to 46.6 ms**, with fps unchanged
+at about 30. The ~33 ms framework-fence cadence share rose **97.7% to 99.3%**; ~16.7 ms share was **0.29%**.
+HUD clock was normal and pictures/smokes were clean. Percentiles are window maxima, not pooled frame percentiles;
+fence bins are delivered proxies, not panel scanout. Source: `.scratch/perf/one-tick30/duo/report.md`;
+product landing/probes/APK: `.scratch/perf/one-tick30/landing.md`.
+**Thor rejection:** the same own-clock 30/fixed-slot policy failed the no-regression cadence rule: ~16.7 ms holds
+rose to **6.0%** (limit **2%**) and ~33 ms holds fell **98.9% → 87.7%**. Fps, p95 and >50 ms were **SAME**,
+and p99 was **BETTER**, but the cadence regression excludes the Thor's 8 Gen 2 class from this rollout.
+Source: `.scratch/perf/one-tick30/thor/report.md`. Odin is untested and unknown chips have no device evidence;
+both retain their prior policy. These are scene/quartet results, not general performance or latency guarantees.
+No device validation of the narrowed landing APK is claimed.
 
 The menu's **Frame rate** choices are **30 / 40 / 60 fps / Unlimited**; no preset or device recommendation changes.
 **40 fps** is a real-game-update cap, not frame generation, and keeps measured `TOTK_REALTIME=1` game speed.
@@ -4203,8 +4429,8 @@ HUD/sky through load, static, pan and reload; unchanged save behavior is not yet
 | `TOTK_VK_REC_ASYNC_SUBMIT` | On when recorder workers are enabled | Explicit `0` keeps walking-thread assembly/submit. Existing diagnostic and software-protection exclusions are unchanged. |
 | `TOTK_ADPF` | Existing render-only session (unset/`legacy`) | `0` disables all CPU hints; `full` opts into the bounded critical-thread group, profile-derived targets and wait-stripped work reporting. |
 | `TOTK_ADPF_TARGET_MS` | `33.3` | Existing render-only target override; nonpositive disables the legacy session. Retained for existing profiles; ignored by `TOTK_ADPF=full`. |
-| `TOTK_FRAME_RATE_HINT` | `0` | `1` requests FIXED_SOURCE content cadence through the window and zero-copy SurfaceControl. It is only a request, never evidence of a panel-mode change. |
-| `TOTK_FRAME_RATE_HINT_HZ` | unset (`0`, off) | Startup-only integer decimal Hz or `max` for the highest advertised window-display rate; needs `TOTK_FRAME_RATE_HINT=1`. Invalid/unavailable rates retain the existing policy. See below. |
+| `TOTK_FRAME_RATE_HINT` | on for fixed-rate Samsung gameplay, off elsewhere | `1` enables FIXED_SOURCE native-window/AHB-child hints and validated foreground window preferences. `0` disables refresh votes, not the guest-unit cap correction. |
+| `TOTK_FRAME_RATE_HINT_HZ` | `max` with the implicit Samsung profile, unset elsewhere | Startup-only integer decimal Hz or `max` for the highest advertised window-display rate. Zero, empty, invalid or unavailable rates fall back to content-rate hints; they do not disable all votes. |
 | `TOTK_RATE_HINT_HOLD` | unset (`0`) | With `TOTK_FRAME_RATE_HINT=1`: `N` ms requests the window's output rate (game interval, frame generation) held at the highest of the last N ms; 0 keeps the configured rate. Live through `totk.ctl`. See below. |
 | `TOTK_ADPF_GPU` | `0` (off) | `1` reports each frame's span (the game's frame origin, else its first submit, to its present, less acquire pacing) against 90 % of the configured period (15 ms native60, else 30 ms), plus on API 35+ the GPU time of the newest completed frame once. Live through `totk.ctl`. See below. |
 
@@ -4306,9 +4532,8 @@ nothing in our hint code; session creation happens only at configuration changes
 `TOTK_FRAME_RATE_HINT=1` requests 60fps for locked/native60. Plain30 requests 30fps only
 without a physical-clock lattice; fixed present slots, display pacing or acquire clocks
 retain a 60fps request so a 30Hz panel mode cannot turn two physical slots into 15fps.
-The SurfaceControl request is also applied to the actual zero-copy child, not only its
-parent window, and permits seamless switches only. No preferred display mode or Android setting is
-written. Panel offerings, request acceptance and actual physical panel cadence must be measured separately
+The SurfaceControl request applies to the zero-copy child and permits seamless switches only.
+Panel offerings, request acceptance and actual physical panel cadence must be measured separately
 on each handheld. Game frame intervals, framework/SurfaceFlinger fences and physical scanout are distinct:
 a successful window return, void transaction or fence diagnostic does not prove a panel-rate change.
 
@@ -4320,18 +4545,29 @@ rate of the last `<ms>`: up at once, down only after the lower rate held that lo
 which follows a panel that took a lower request. Logs `[totk-perf] TOTK_RATE_HINT_HOLD=N ms (launch|live)`; each
 change still logs `window frame-rate hint=`. Measure the number of those lines and fps dips after 60→30→60 per arm.
 
-`TOTK_FRAME_RATE_HINT_HZ=120` plus `TOTK_FRAME_RATE_HINT=1` is an experimental app-side FIXED_SOURCE
-request on both the native window and actual AHB child. Unset/empty/`0` keeps the exact existing hint
-policy. Integer decimal Hz is accepted (no signs, fractions or suffixes); the current window's
+`TOTK_FRAME_RATE_HINT_HZ=120` plus `TOTK_FRAME_RATE_HINT=1` requests 120 Hz on the native window
+and AHB child. An explicit enable with an unset, empty or zero rate keeps the content-rate policy.
+Integer decimal Hz is accepted (no signs, fractions or suffixes). The current window's
 `decorView.getDisplay().getSupportedModes()` must advertise that rate within 0.01 Hz, allowing float
 rounding such as 120.00001 but not substituting a distinct fractional mode. `max` instead selects the highest finite
 positive rate advertised by that same display, retaining its fractional Hz through both native hint targets.
+On Samsung, ordinary fixed-rate gameplay defaults to `max` so the request persists during controller-only play.
+Frame generation, FPS Auto and explicit display-clock profiles keep their own refresh policies.
+A validated override also sets the activity window's preferred refresh rate during gameplay.
+Pausing clears that preference and resuming reapplies it. Android still applies the user's refresh-rate setting.
 There is no default-display fallback. Window creation/recreation and existing readiness/configuration/focus/resume callbacks
 revalidate against the current window display; a missing display, unadvertised rate or JNI failure logs
 a refusal and restores the old hint policy. A validated override takes precedence over per-frame
-content-rate recomputation and `TOTK_RATE_HINT_HOLD`, but changes no game/presentation pacing.
-`TOTK_FRAME_RATE_HINT=0` leaves the override ineffective and logs that it requires `=1`.
-This is not a preferred-mode/system-setting write and cannot override an OS/user refresh-rate vote.
+content-rate recomputation and `TOTK_RATE_HINT_HOLD`. Ordinary fixed guest pacing converts 60 Hz guest ticks to
+physical refresh slots on Android so that 30/60 FPS caps stay at 30/60 on compatible 60/120 Hz panels.
+Non-divisor displays deliberately round up to whole display slots, not alternating fractional cadence:
+at 90 Hz the 30/60 choices yield 30/45 fps, at 100 Hz 25/50, and at 144 Hz 28.8/48.
+Explicit display/acquire clocks, uncapped, frame generation and FPS Auto retain their own authority;
+configured FPS Auto suspended on a non-60-Hz panel is not repaired by this ordinary-cap conversion.
+`TOTK_FRAME_RATE_HINT=0` disables refresh votes, but does not undo the cap correction.
+Zero/empty/invalid `TOTK_FRAME_RATE_HINT_HZ` retains content-rate fallback, including implicit Samsung hints.
+Samsung-specific controller-only idle behavior and its power/thermal cost still need an affected Samsung device;
+non-Samsung handheld checks cannot establish that vendor fix.
 Treat an accepted hint only as a request; measure game intervals, framework fences and real physical
 panel cadence separately before claiming even 40 fps at 120 Hz.
 

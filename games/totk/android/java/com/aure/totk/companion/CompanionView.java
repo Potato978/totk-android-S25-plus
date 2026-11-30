@@ -90,8 +90,16 @@ public final class CompanionView extends View implements SnapshotPoller.Listener
     }
     @Override protected void onDetachedFromWindow() {
         poller.stop();
-        if (assets != null) { assets.close(); assets = null; }
+        if (assets != null) { assets.close("view_detached"); assets = null; }
         super.onDetachedFromWindow();
+    }
+    @Override protected void onVisibilityChanged(View changedView, int visibility) {
+        super.onVisibilityChanged(changedView, visibility);
+        if (assets != null) assets.setCacheVisible(isShown() && getWindowVisibility() == VISIBLE);
+    }
+    @Override protected void onWindowVisibilityChanged(int visibility) {
+        super.onWindowVisibilityChanged(visibility);
+        if (assets != null) assets.setCacheVisible(isShown() && visibility == VISIBLE);
     }
     @Override protected void onSizeChanged(int w, int h, int oldw, int oldh) {
         super.onSizeChanged(w, h, oldw, oldh);
@@ -191,6 +199,7 @@ public final class CompanionView extends View implements SnapshotPoller.Listener
     @Override protected void onDraw(Canvas c) {
         super.onDraw(c);
         if (assets == null) return;
+        assets.logCaches(isShown() && getWindowVisibility() == VISIBLE, android.os.SystemClock.elapsedRealtime());
         targets.clear(); buttonRequests.clear();
         actionView = poller.actions.state();
         INK = assets.color("text", 0xffe9e5d5); MUTED = assets.color("textDim", 0xffaaa997);

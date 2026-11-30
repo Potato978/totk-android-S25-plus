@@ -50,7 +50,7 @@ C_PRELUDE = r'''
 #include "android_game_hold.h"
 static AndroidGameHold game_hold;
 static struct { int paused; } game_pause;
-static int background_calls, background[32], audio_calls, input_clears;
+static int background_calls, background[512], audio_calls, input_clears;
 static int64_t game_input_after_ns;
 static uint64_t clock_ns;
 static uint64_t mono_ns(void) { return ++clock_ns; }
@@ -60,7 +60,8 @@ static void runtime_audio_output_pause(int paused) { (void)paused; audio_calls++
 static void runtime_input_clear(void) { input_clears++; }
 static void (*vk_wb_alias_report)(const char *phase);
 static void present_timeline_lifecycle(int window, int paused) { (void)window; (void)paused; }
-static void vk_pcache_background(int paused) { assert(background_calls < 32); background[background_calls++] = paused; }
+static void vk_pcache_background(int paused) { assert(background_calls < 512); background[background_calls++] = paused; }
+static void focus_trace_reset(const char *event, int value) { (void)event; (void)value; }
 '''
 C_MARKER_PRELUDE = r'''
 static int g_log_fd = 1;

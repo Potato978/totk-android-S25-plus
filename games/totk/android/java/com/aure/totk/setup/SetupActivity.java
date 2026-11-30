@@ -1537,7 +1537,8 @@ public final class SetupActivity extends Activity implements SetupService.Listen
                     break;
                 }
                 case "rumble":
-                    fact(Strings.STRENGTH, value.equals("0") ? Strings.valueName(key, value) : value + " % of the game's rumble");
+                    fact(Strings.STRENGTH, value.equals("0") ? Strings.valueName(key, value) : value + " % of the game's rumble signal"
+                            + (settings.number(key) > 100 ? ", capped at the motor's maximum" : ""));
                     break;
                 case "audio_latency":
                     fact(Strings.SOUND_BUFFER, value.equals("low") ? "10 ms" : value.equals("safe") ? "40 ms" : "20 ms");
@@ -3230,8 +3231,34 @@ public final class SetupActivity extends Activity implements SetupService.Listen
             // Longest first so a filename cannot leave the rest of a containing path or URI behind.
             excluded.sort((a, b) -> Integer.compare(b.length(), a.length()));
             // Scrub the message before JSON encoding, not the structural stage/code or source summaries.
-            metadata.append("Result JSON: ").append(SetupService.failure(result.optString("stage"), result.optString("code"),
-                    SetupDetails.scrub(result.optString("message"), excluded))).append('\n');
+            try {
+                JSONObject shared = new JSONObject(SetupService.failure(result.optString("stage"), result.optString("code"),
+                        SetupDetails.scrub(result.optString("message"), excluded)));
+                JSONObject verification = result.optJSONObject("romfsVerification");
+                if ("romfs_integrity".equals(result.optString("code")) && verification != null) {
+                    JSONObject details = new JSONObject()
+                            .put("ivfcGood", verification.optJSONArray("ivfcGood"))
+                            .put("ivfcFailed", verification.optJSONArray("ivfcFailed"))
+                            .put("mergedBytes", verification.optLong("mergedBytes"))
+                            .put("expectedBytes", verification.optLong("expectedBytes"));
+                    for (String role : new String[]{"base", "update"}) {
+                        JSONObject input = verification.optJSONObject(role);
+                        if (input != null) {
+                            JSONObject source = new JSONObject().put("programBytes", input.optLong("programBytes"));
+                            JSONArray sections = input.optJSONArray("sections"), geometry = new JSONArray();
+                            for (int i = 0; sections != null && i < Math.min(4, sections.length()); i++) {
+                                JSONObject section = sections.optJSONObject(i);
+                                if (section != null) geometry.put(new JSONObject()
+                                        .put("index", section.optInt("index")).put("offset", section.optLong("offset"))
+                                        .put("bytes", section.optLong("bytes")));
+                            }
+                            details.put(role, source.put("sections", geometry));
+                        }
+                    }
+                    shared.put("romfsVerification", details);
+                }
+                metadata.append("Result JSON: ").append(shared).append('\n');
+            } catch (JSONException impossible) { throw new IllegalStateException(impossible); }
             String report = SetupDetails.build(metadata.toString(), game, result.optString("stage"), excluded);
             main.post(() -> {
                 sharingDetails = false;

@@ -20,6 +20,7 @@
 #include <sys/syscall.h>
 #include <fcntl.h>
 #ifdef __linux__
+#include "thread_place.h"
 #include <linux/futex.h>
 #include <limits.h>
 #include <sys/prctl.h>
@@ -271,6 +272,8 @@ static _Atomic uint64_t g_vma_test_limit = UINT64_MAX;
 static uint64_t g_vma_test_maps, g_vma_test_max;
 static int g_vma_test_sample;
 static _Thread_local uint64_t g_vma_test_reads;
+/* Same-thread row fixture for deterministic warning-only arrival/growth tests; absent in production. */
+static _Thread_local struct { int set; uint64_t maps, maximum; } g_map_warn_test_sample;
 #endif
 static pthread_mutex_t g_vma_mu = PTHREAD_MUTEX_INITIALIZER;
 /* Requests never take g_vma_mu: a scan (or classification) may hold it for hundreds of milliseconds.
@@ -294,7 +297,7 @@ static void vma_start(void);
    the only publication consumed by presentation. Warning-only scans take no tracker locks. */
 static pthread_once_t g_map_warn_once = PTHREAD_ONCE_INIT;
 static int g_map_warn_enabled;
-static unsigned g_map_warn_mode, g_map_warn_test_samples;
+static unsigned g_map_warn_mode, g_map_warn_test_samples, g_map_warn_test_band;
 /* Startup publication from the runtime's immutable ordinary-frame CLOCK_MONOTONIC origin.
    Zero means no runtime origin was supplied (graphics-only hosts); traces never invent one. */
 static _Atomic uint64_t g_map_warn_frame_origin;
@@ -314,10 +317,18 @@ static unsigned map_warn_percent(const char *name, unsigned fallback) {
 }
 static void map_warn_configure(void) {
     const char *value = getenv("TOTK_MAP_WARN");
-    g_map_warn_mode = value && !strcmp(value, "1") ? 1 :
+    g_map_warn_mode = !value || !strcmp(value, "1") ? 1 :
                       value && !strcmp(value, "2") ? 2 : value && !strcmp(value, "3") ? 3 : 0;
     g_map_warn_enabled = g_map_warn_mode != 0;
     if (!g_map_warn_enabled) return;
+    if (g_map_warn_mode == 2) {
+        const char *band = getenv("TOTK_MAP_WARN_TEST_BAND");
+        if (band) {
+            static const char *const names[] = {"slow", "medium", "fast"};
+            for (unsigned i = 0; i < 3; i++) if (!strcmp(band, names[i])) g_map_warn_test_band = i + 1;
+            if (!g_map_warn_test_band) LOG("[map-warn] invalid TOTK_MAP_WARN_TEST_BAND; using adaptive cadence");
+        }
+    }
     if (g_map_warn_mode == 3) {
         g_map_warn_thresholds = nvn_map_warn_test_thresholds(1);
         return; /* Fixed test sequence deliberately ignores startup percentage overrides. */
@@ -553,69 +564,211 @@ static uint64_t vma_clock_ns(void) {
     struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
     return (uint64_t)now.tv_sec * 1000000000 + now.tv_nsec;
 }
-static void *vma_worker(void *unused) {
-    (void)unused;
+enum { VMA_CREATE_WARNING, VMA_CREATE_LAG, VMA_CREATE_DIAGNOSTIC };
 #ifdef __linux__
-    prctl(PR_SET_NAME, "totk-vmascan", 0, 0, 0);
-    /* Linux nice is per-thread. Failure to lower priority is harmless; never renice the game thread. */
-    nice(10);
+static void vma_place(int creator) {
+    int legacy = creator != VMA_CREATE_WARNING;
+    totk_thread_start("totk-vmascan", NULL);
+    errno = 0; int inherited_nice = getpriority(PRIO_PROCESS, 0);
+    int requested_nice = legacy ? (inherited_nice + 10 > 19 ? 19 : inherited_nice + 10) :
+                                     (inherited_nice > 10 ? inherited_nice : 10);
+    errno = 0;
+    int nice_error = 0;
+    if (legacy) { if (nice(10) == -1 && errno) nice_error = errno; }
+    else if (setpriority(PRIO_PROCESS, 0, requested_nice)) nice_error = errno;
+    cpu_set_t allowed, preferred, actual;
+    const char *source = "inherited", *policy = creator == VMA_CREATE_LAG ? "lag-inherited" :
+        creator == VMA_CREATE_DIAGNOSTIC ? "diagnostic-inherited" : "warning-background-unavailable";
+    int affinity_error = 0, have_preferred = 0;
+    if (legacy) {
+        affinity_error = sched_getaffinity(0, sizeof preferred, &preferred) ? errno : 0;
+        have_preferred = !affinity_error;
+    } else if (!(affinity_error = totk_thread_launch_affinity(&allowed))) {
+        cpu_set_t game, spare; unsigned capacity[CPU_SETSIZE]; const char *decision;
+        totk_thread_game_select("/sys/devices/system/cpu", &allowed, getenv("TOTK_AFFINITY_GAME"),
+                               &game, capacity, &source, &decision);
+        /* Explicit frame-thread pins may differ from GAME. Exclude their union when spare CPUs exist. */
+        static const char *const keys[] = {"TOTK_AFFINITY_WALK", "TOTK_AFFINITY_RECW"};
+        for (unsigned i = 0; i < sizeof keys / sizeof *keys; i++) {
+            const char *value = getenv(keys[i]); cpu_set_t pins;
+            if (value && totk_thread_cpu_parse(value, &pins)) CPU_OR(&game, &game, &pins);
+        }
+        spare = allowed;
+        for (unsigned cpu = 0; cpu < CPU_SETSIZE; cpu++) if (CPU_ISSET(cpu, &game)) CPU_CLR(cpu, &spare);
+        int isolated = CPU_COUNT(&spare) != 0;
+        totk_thread_background_select("/sys/devices/system/cpu", isolated ? &spare : &allowed,
+                                      &preferred, capacity, &source, &decision);
+        policy = isolated ? "warning-background-spare" : "warning-background-shared";
+        have_preferred = 1;
+        if (sched_setaffinity(0, sizeof preferred, &preferred)) affinity_error = errno;
+    }
+    char requested[CPU_SETSIZE * 6], effective[CPU_SETSIZE * 6];
+    if (have_preferred) totk_thread_mask_text(&preferred, requested, sizeof requested);
+    else snprintf(requested, sizeof requested, "?");
+    int read_error = sched_getaffinity(0, sizeof actual, &actual) ? errno : 0;
+    if (!read_error) totk_thread_mask_text(&actual, effective, sizeof effective);
+    else snprintf(effective, sizeof effective, "?");
+    errno = 0; int actual_nice = getpriority(PRIO_PROCESS, 0), nice_read_error = errno;
+    LOG("[vma-schedule] creator=%s policy=%s requested_nice=%d nice=%d nice_errno=%d nice_read_errno=%d requested_affinity=%s affinity=%s affinity_errno=%d affinity_read_errno=%d source=%s",
+        creator == VMA_CREATE_LAG ? "lag" : creator == VMA_CREATE_DIAGNOSTIC ? "diagnostic" : "warning",
+        policy, requested_nice, actual_nice, nice_error, nice_read_error,
+        requested, effective, affinity_error, read_error, source);
+}
 #endif
-    uint64_t scan_period = (uint64_t)g_vma_period_ms * 1000000;
-    uint64_t warn_period = (uint64_t)MAP_WARN_PERIOD_MS * 1000000;
-    uint64_t next_scan = vma_clock_ns() + scan_period, next_warn = vma_clock_ns() + warn_period;
-    for (;;) {
-        /* Independent deadlines preserve lag's configured cadence. Requests never advance either.
-           No game/render/present thread scans for this feature, including its startup sample. */
-        uint64_t now = vma_clock_ns(), due = next_scan;
-        if (g_map_warn_enabled && next_warn < due) due = next_warn;
-        uint64_t wait = due > now ? due - now : 0;
-        struct timespec delay = {wait / 1000000000, wait % 1000000000};
-        while (nanosleep(&delay, &delay)) if (errno != EINTR) die("VMA sampler sleep: %d", errno);
-        now = vma_clock_ns();
-        int scan_due = now >= next_scan, warn_due = g_map_warn_enabled && now >= next_warn;
-        unsigned requests = scan_due ? atomic_exchange_explicit(&g_vma_requests, 0, memory_order_acquire) : 0;
-        int lag_scan = scan_due && (g_lag_enabled || requests);
-        if (scan_due) next_scan = now + scan_period;
-        if (!lag_scan && !warn_due) continue;
-        uint64_t start = vma_clock_ns(), maps = 0, maximum = 0;
-        if (lag_scan) {
-            /* Reuse the existing traversal, including classification when explicitly requested. */
+/* Worker-owned completed sample: warning evaluation never changes lag's budget or deadline. */
+typedef struct {
+    uint64_t maps, maximum, completed_ns, warning_scans, warning_reuses;
+    uint64_t sample_epoch, observed_epoch, activity_events;
+    int activity_pending;
+    nvn_map_warn_cadence cadence;
+} vma_worker_sample;
+static unsigned vma_warn_period(const vma_worker_sample *sample, uint64_t now) {
+    if (g_map_warn_mode == 3 || nvn_dirty_map_warn_notice()) return MAP_WARN_PERIOD_MS;
+    if (g_map_warn_test_band) {
+        static const unsigned periods[] = {NVN_MAP_WARN_SLOW_MS, NVN_MAP_WARN_MEDIUM_MS, NVN_MAP_WARN_FAST_MS};
+        return periods[g_map_warn_test_band - 1];
+    }
+    return nvn_map_warn_cadence_period(&sample->cadence, now);
+}
+static uint64_t vma_warn_deadline(const vma_worker_sample *sample, uint64_t now,
+                                  uint64_t previous, int warn_due) {
+    /* Anchor to the completed observation, strictly after its interval. At exactly five
+       seconds the old sample is still fresh; do not reuse it and defer another full period. */
+    uint64_t completed = sample->completed_ns ? sample->completed_ns : now;
+    uint64_t candidate = completed + (uint64_t)vma_warn_period(sample, now) * 1000000;
+    if (candidate < now) candidate = now;
+    candidate++;
+    return warn_due || candidate < previous ? candidate : previous;
+}
+/* Worker-only five-second probe of the existing pool-lifetime publication. No new producer
+   work, render/fault callback, tracker lock, wake syscall or procfs traversal. It is a hint,
+   not an authoritative loading-state decoder; pool reuse/foreign mappings can be invisible. */
+static int vma_worker_activity(vma_worker_sample *sample, uint64_t now) {
+    uint64_t epoch = nvn_dirty_lag_epoch();
+    if (epoch == sample->observed_epoch) return 0;
+    sample->observed_epoch = epoch;
+    sample->activity_events++;
+    sample->activity_pending = 1;
+    nvn_map_warn_cadence_boost(&sample->cadence, now);
+    return 1;
+}
+static void vma_worker_poll(vma_worker_sample *sample, int lag_scan, unsigned requests, int warn_due) {
+    uint64_t start = vma_clock_ns();
+    int scanned = lag_scan;
+    if (lag_scan) {
+        if (g_map_warn_enabled) sample->sample_epoch = nvn_dirty_lag_epoch();
+        /* Reuse the existing traversal, including classification when explicitly requested. */
 #ifdef __linux__
-            if (requests & VMA_CLASSES) nvn_dirty_lag_vma_report();
-            else
+        if (requests & VMA_CLASSES) nvn_dirty_lag_vma_report();
+        else
 #endif
-                nvn_dirty_lag_vma_refresh();
-            maps = atomic_load(&g_vma_missing_maps) ? 0 : atomic_load(&g_vma_count);
-            maximum = atomic_load(&g_vma_max);
+            nvn_dirty_lag_vma_refresh();
+        sample->maps = atomic_load(&g_vma_missing_maps) ? 0 : atomic_load(&g_vma_count);
+        sample->maximum = atomic_load(&g_vma_max);
+        sample->completed_ns = vma_clock_ns();
+    }
+    uint64_t cached_epoch = sample->sample_epoch, check_epoch = 0, sample_age_ns = UINT64_MAX;
+    const char *reason = "lag";
+    if (warn_due) {
+        uint64_t now = vma_clock_ns();
+        if (sample->completed_ns && now >= sample->completed_ns)
+            sample_age_ns = now - sample->completed_ns;
+        if (sample->completed_ns && now >= sample->completed_ns &&
+            now - sample->completed_ns <= (uint64_t)MAP_WARN_PERIOD_MS * 1000000 &&
+            sample->sample_epoch == (check_epoch = nvn_dirty_lag_epoch())) {
+            reason = "reuse";
+            sample->warning_reuses++;
         } else {
+            reason = !sample->completed_ns ? "no_sample" : now < sample->completed_ns ? "clock" :
+                     sample_age_ns > (uint64_t)MAP_WARN_PERIOD_MS * 1000000 ? "stale" : "epoch";
             /* No g_vma_mu, g_slot_mu, pool or runtime locks in warning-only sampling. */
-            maps = vma_read("/proc/self/maps", 1);
-            maximum = vma_read("/proc/sys/vm/max_map_count", 0);
+            sample->warning_scans++;
+            scanned = 1; start = now;
+            sample->sample_epoch = nvn_dirty_lag_epoch(); /* before traversal: a concurrent change invalidates reuse */
+            sample->maps = vma_read("/proc/self/maps", 1);
+            sample->maximum = vma_read("/proc/sys/vm/max_map_count", 0);
+#ifdef TOTK_VK_TESTS
+            if (g_map_warn_test_sample.set) {
+                sample->maps = g_map_warn_test_sample.maps;
+                sample->maximum = g_map_warn_test_sample.maximum;
+            }
+#endif
+            sample->completed_ns = vma_clock_ns();
         }
-        /* Trace duration covers traversal/sysctl (and existing lag/classification work), not
-           warning policy/logging, telemetry publication or sleep. Only diagnostic modes read it. */
-        uint64_t scan_elapsed = g_map_warn_mode >= 2 ? vma_clock_ns() - start : 0;
-        if (warn_due) {
-            map_warn_sample(maps, maximum);
-            next_warn = vma_clock_ns() + warn_period;
-        }
-        if (scan_due) next_scan = vma_clock_ns() + scan_period;
-        uint64_t elapsed = vma_clock_ns() - start;
-        if (g_map_warn_mode >= 2) {
-            unsigned phase = g_map_warn_mode == 3 ?
-                (g_map_warn_test_samples + NVN_MAP_WARN_TEST_PHASE_SAMPLES - 1) / NVN_MAP_WARN_TEST_PHASE_SAMPLES : 0;
-            LOG("[map-warn-scan] start_ns=%llu duration_us=%llu rows=%llu frame_origin_ns=%llu warn=%d notice=%d test_phase=%u log=%u show=%u clear=%u",
-                (unsigned long long)start, (unsigned long long)(scan_elapsed / 1000),
-                (unsigned long long)maps, (unsigned long long)atomic_load_explicit(&g_map_warn_frame_origin, memory_order_relaxed),
-                warn_due, nvn_dirty_map_warn_notice(), phase, g_map_warn_thresholds.log_percent,
-                g_map_warn_thresholds.notice_percent, g_map_warn_thresholds.clear_percent);
-        }
+    }
+    uint64_t jump_rows = 0;
+    if (scanned && g_map_warn_enabled)
+        jump_rows = nvn_map_warn_cadence_sample(&sample->cadence, sample->maps,
+            sample->maximum ? sample->maximum : 65530, sample->completed_ns);
+    if (warn_due) {
+        map_warn_sample(sample->maps, sample->maximum);
+    }
+    /* Reuse-only evaluations are not traversals: keep scan telemetry and duration truthful. */
+    uint64_t elapsed = vma_clock_ns() - start;
+    if (g_map_warn_mode >= 2) {
+        unsigned phase = g_map_warn_mode == 3 ?
+            (g_map_warn_test_samples + NVN_MAP_WARN_TEST_PHASE_SAMPLES - 1) / NVN_MAP_WARN_TEST_PHASE_SAMPLES : 0;
+        uint64_t scan_elapsed = scanned ? sample->completed_ns - start : 0;
+        LOG("[map-warn-scan] start_ns=%llu duration_us=%llu rows=%llu frame_origin_ns=%llu warn=%d notice=%d test_phase=%u log=%u show=%u clear=%u scanned=%d warning_scans=%llu warning_reuses=%llu cadence_ms=%u jump_rows=%llu activity=%d activity_events=%llu forced_band=%u lag_scan=%d reason=%s cached_epoch=%llu check_epoch=%llu probe_epoch=%llu sample_age_ns=%llu",
+            (unsigned long long)start, (unsigned long long)(scan_elapsed / 1000),
+            (unsigned long long)sample->maps, (unsigned long long)atomic_load_explicit(&g_map_warn_frame_origin, memory_order_relaxed),
+            warn_due, nvn_dirty_map_warn_notice(), phase, g_map_warn_thresholds.log_percent,
+            g_map_warn_thresholds.notice_percent, g_map_warn_thresholds.clear_percent, scanned,
+            (unsigned long long)sample->warning_scans, (unsigned long long)sample->warning_reuses,
+            vma_warn_period(sample, vma_clock_ns()), (unsigned long long)jump_rows,
+            sample->activity_pending, (unsigned long long)sample->activity_events, g_map_warn_test_band,
+            lag_scan, reason, (unsigned long long)cached_epoch, (unsigned long long)check_epoch,
+            (unsigned long long)sample->observed_epoch, (unsigned long long)sample_age_ns);
+    }
+    sample->activity_pending = 0;
+    if (scanned) {
         pthread_mutex_lock(&g_vma_scan_mu);
         g_vma_scan_stats[0]++;
         g_vma_scan_stats[1] += !!(requests & VMA_EPOCH);
         g_vma_scan_stats[2] += elapsed;
         if (elapsed > g_vma_scan_stats[3]) g_vma_scan_stats[3] = elapsed;
         pthread_mutex_unlock(&g_vma_scan_mu);
+    }
+}
+static void *vma_worker(void *creator) {
+#ifdef __linux__
+    /* Preserve lag and independently requested diagnostic scheduling; normalize only warning-only creation. */
+    vma_place((int)(uintptr_t)creator);
+#else
+    (void)creator;
+#endif
+    uint64_t scan_period = (uint64_t)g_vma_period_ms * 1000000;
+    const uint64_t probe_period = (uint64_t)MAP_WARN_PERIOD_MS * 1000000;
+    uint64_t now = vma_clock_ns(), next_scan = now + scan_period;
+    uint64_t next_warn = now + probe_period, next_probe = next_warn;
+    vma_worker_sample sample = {.observed_epoch = nvn_dirty_lag_epoch()};
+    for (;;) {
+        /* Lag deadlines remain independent. A lightweight epoch probe may bring only the
+           warning deadline forward; all procfs reads remain on this worker. */
+        now = vma_clock_ns(); uint64_t due = next_scan;
+        if (g_map_warn_enabled) {
+            if (next_warn < due) due = next_warn;
+            if (next_probe < due) due = next_probe;
+        }
+        uint64_t wait = due > now ? due - now : 0;
+        struct timespec delay = {wait / 1000000000, wait % 1000000000};
+        while (nanosleep(&delay, &delay)) if (errno != EINTR) die("VMA sampler sleep: %d", errno);
+        now = vma_clock_ns();
+        if (g_map_warn_enabled && now >= next_probe) {
+            next_probe = now + probe_period;
+            if (vma_worker_activity(&sample, now)) next_warn = now;
+        }
+        int scan_due = now >= next_scan, warn_due = g_map_warn_enabled && now >= next_warn;
+        unsigned requests = scan_due ? atomic_exchange_explicit(&g_vma_requests, 0, memory_order_acquire) : 0;
+        int lag_scan = scan_due && (g_lag_enabled || requests);
+        if (scan_due) next_scan = now + scan_period;
+        if (!lag_scan && !warn_due) continue;
+        vma_worker_poll(&sample, lag_scan, requests, warn_due);
+        if (g_map_warn_enabled) {
+            now = vma_clock_ns();
+            next_warn = vma_warn_deadline(&sample, now, next_warn, warn_due);
+        }
+        if (scan_due) next_scan = vma_clock_ns() + scan_period;
     }
     return NULL;
 }
@@ -638,10 +791,17 @@ static void vma_start(void) {
     pthread_attr_t attr;
     if (pthread_attr_init(&attr)) die("VMA sampler thread attributes");
     if (pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED)) die("VMA sampler detach");
+    const nvn_map_warn_thresholds startup_thresholds = g_map_warn_thresholds;
     pthread_t thread;
-    int result = pthread_create(&thread, &attr, vma_worker, NULL);
+    uintptr_t creator = g_lag_enabled ? VMA_CREATE_LAG :
+                        g_map_warn_enabled ? VMA_CREATE_WARNING : VMA_CREATE_DIAGNOSTIC;
+    int result = pthread_create(&thread, &attr, vma_worker, (void *)creator);
     pthread_attr_destroy(&attr);
     if (result) die("VMA sampler thread: %d", result);
+    if (g_map_warn_enabled)
+        LOG("[map-warn] started mode=%u period_ms=%u log=%u notice=%u clear=%u; warning only, does not prevent the system from closing the game at the map limit",
+            g_map_warn_mode, (unsigned)MAP_WARN_PERIOD_MS, startup_thresholds.log_percent,
+            startup_thresholds.notice_percent, startup_thresholds.clear_percent);
 }
 #ifdef TOTK_VK_TESTS
 void nvn_dirty_lag_test_vma_limit(uint64_t limit) {
