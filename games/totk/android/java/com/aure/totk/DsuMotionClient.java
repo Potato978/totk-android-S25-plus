@@ -156,7 +156,7 @@ public final class DsuMotionClient {
                     float az = dsuAy;
                     float gx = pitch;
                     float gy = -roll;
-                    float gz = yaw;
+                    float gz = -yaw;
 
                     lastPacketMs = SystemClock.elapsedRealtime();
                     if (!reportedLive) {
