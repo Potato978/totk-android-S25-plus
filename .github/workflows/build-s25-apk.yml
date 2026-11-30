@@ -18,7 +18,7 @@ on:
       version_name:
         description: "APK versionName (e.g. 1.0.2-s25)"
         type: string
-        default: "1.0.5-s25"
+        default: "1.1.0-s25"
 
 permissions:
   contents: read
@@ -47,12 +47,13 @@ jobs:
 
           resolve_pr45_pr46_conflicts() {
             python3 - <<'PY'
-          import re, subprocess, sys
+          import difflib, re, subprocess, sys
           from pathlib import Path
 
           unmerged = subprocess.check_output(["git", "diff", "--name-only", "--diff-filter=U"], text=True).splitlines()
           allowed = {
               "CHANGELOG.md",
+              "games/totk/android/java/com/aure/totk/setup/Settings.java",
               "games/totk/android/java/com/aure/totk/setup/Strings.java",
               "games/totk/android/java/com/aure/totk/setup/SetupActivity.java",
           }
@@ -65,6 +66,56 @@ jobs:
               r"<<<<<<< [^\n]*\n(.*?)\|\|\|\|\|\|\| [^\n]*\n(.*?)=======\n(.*?)>>>>>>> [^\n]*\n",
               re.DOTALL,
           )
+
+          def line_three_way(ours_lines, base_lines, theirs_lines):
+              """Exact non-overlapping line-level 3-way merge; returns None if same base line was edited differently on both sides."""
+              sm_o = difflib.SequenceMatcher(None, base_lines, ours_lines)
+              sm_t = difflib.SequenceMatcher(None, base_lines, theirs_lines)
+              ops_o = [op for op in sm_o.get_opcodes() if op[0] != "equal"]
+              ops_t = [op for op in sm_t.get_opcodes() if op[0] != "equal"]
+              # Collect edits keyed by base span; allow adjacent inserts at same base index (ours then theirs)
+              out = []
+              bi = 0
+              oi = 0
+              ti = 0
+              while oi < len(ops_o) or ti < len(ops_t):
+                  next_o = ops_o[oi] if oi < len(ops_o) else None
+                  next_t = ops_t[ti] if ti < len(ops_t) else None
+                  if next_o and (not next_t or next_o[1] < next_t[1] or (next_o[1] == next_t[1] and next_o[0] == "insert" and next_t[0] != "insert")):
+                      tag, i1, i2, j1, j2 = next_o
+                      if next_t and i2 > next_t[1]:
+                          return None  # overlapping base span edit
+                      out.extend(base_lines[bi:i1])
+                      out.extend(ours_lines[j1:j2])
+                      bi = i2
+                      oi += 1
+                  elif next_t and (not next_o or next_t[1] < next_o[1] or (next_t[1] == next_o[1] and next_t[0] == "insert" and next_o[0] != "insert")):
+                      tag, i1, i2, j1, j2 = next_t
+                      if next_o and i2 > next_o[1]:
+                          return None  # overlapping base span edit
+                      out.extend(base_lines[bi:i1])
+                      out.extend(theirs_lines[j1:j2])
+                      bi = i2
+                      ti += 1
+                  else:
+                      # Both start at same base index
+                      if next_o[0] == "insert" and next_t[0] == "insert":
+                          out.extend(base_lines[bi:next_o[1]])
+                          out.extend(ours_lines[next_o[3]:next_o[4]])
+                          out.extend(theirs_lines[next_t[3]:next_t[4]])
+                          bi = next_o[2]
+                          oi += 1
+                          ti += 1
+                      elif ours_lines[next_o[3]:next_o[4]] == theirs_lines[next_t[3]:next_t[4]] and next_o[2] == next_t[2]:
+                          out.extend(base_lines[bi:next_o[1]])
+                          out.extend(ours_lines[next_o[3]:next_o[4]])
+                          bi = next_o[2]
+                          oi += 1
+                          ti += 1
+                      else:
+                          return None
+              out.extend(base_lines[bi:])
+              return "".join(out)
 
           def merge_diff3_hunk(filename, ours, base, theirs):
               # Special case 1: comma-separated REQ_* = N declarations in SetupActivity.java
@@ -93,15 +144,34 @@ jobs:
                   if pairs:
                       return f"{indent}{prefix}" + ", ".join(pairs) + ";\n"
 
-              # Special case 2: pure adjacent insertion (base is empty) -> keep BOTH verbatim (never drop braces/try!)
+              # Special case 2: Settings.java latencyLocked() edited by both upstream (oneTickThirty) and PR #46 (LSFG)
+              if filename.endswith("Settings.java") and "boolean latencyLocked()" in ours and "boolean latencyLocked()" in theirs:
+                  tm = re.search(r"boolean latencyLocked\(\)\s*\{\s*return\s+([^;]+);\s*\}", theirs)
+                  om = re.search(r"boolean latencyLocked\(\)\s*\{\s*return\s+([^;]+);\s*\}", ours)
+                  if tm and om:
+                      t_expr = tm.group(1).strip()
+                      merged_expr = t_expr if "oneTickThirty()" in t_expr else f"oneTickThirty() || {t_expr}"
+                      return ours[:om.start()] + f"boolean latencyLocked() {{ return {merged_expr}; }}" + ours[om.end():]
+
+              # Special case 3: Settings.java TOTK_ACQUIRE_SLACK guard edited by both upstream (!latencyLocked()) and PR #46
+              if filename.endswith("Settings.java") and "TOTK_ACQUIRE_SLACK=" in ours and "TOTK_ACQUIRE_SLACK=" in theirs:
+                  if "if (!latencyLocked())" in ours:
+                      return ours
+
+              # Special case 4: pure adjacent insertion (base is empty) -> keep BOTH verbatim
               if not base:
                   return ours + theirs
 
-              # Special case 3: both sides kept base as prefix -> keep ours + theirs' addition after base
+              # Special case 5: clean line-level 3-way merge (handles Settings.java toEnv() / OPTIONS / FRAMEGEN_BLOCK with zero duplication)
+              merged_lines = line_three_way(ours.splitlines(keepends=True), base.splitlines(keepends=True), theirs.splitlines(keepends=True))
+              if merged_lines is not None:
+                  return merged_lines
+
+              # Special case 6: both sides kept base as prefix -> keep ours + theirs' addition after base
               if ours.startswith(base) and theirs.startswith(base):
                   return ours + theirs[len(base):]
 
-              # Special case 4: both sides kept base as suffix -> keep ours' prefix + theirs
+              # Special case 7: both sides kept base as suffix -> keep ours' prefix + theirs
               if ours.endswith(base) and theirs.endswith(base):
                   return ours[:-len(base)] + theirs
 
@@ -204,6 +274,13 @@ jobs:
             "build-tools;35.0.0" \
             "ndk;28.2.13676358"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+
+      - name: Pre-flight compile Java sources (fast fail before native build)
+        run: |
+          set -euo pipefail
+          python3 games/totk/android/apk/build_dex.py --android-sdk "$ANDROID_HOME" --out "$RUNNER_TEMP/preflight-classes.dex"
+          rm -f "$RUNNER_TEMP/preflight-classes.dex"
+          echo "All Java sources compiled cleanly to DEX!"
 
       - name: Read pinned Turnip SHA-256
         id: turnip-pin
