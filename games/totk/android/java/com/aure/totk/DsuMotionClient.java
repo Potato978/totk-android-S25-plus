@@ -152,14 +152,13 @@ public final class DsuMotionClient {
 
                     if (!Float.isFinite(dsuAx) || !Float.isFinite(pitch)) continue;
 
-                    // Joycon2Android / Cemuhook DSU -> TotK Native MotionAxes frame (x=right, y=forward, z=up; flat z=-1g)
-                    // Right-handed rule: +X=pitch up, +Y=roll right (+roll), +Z=yaw left (-yaw).
+                    // Restored original working Eden/Yuzu DSU -> TotK Native MotionAxes frame (x=right, y=forward, z=up; flat z=-1g)
                     float ax = dsuAx;
                     float ay = -dsuAz;
                     float az = dsuAy;
                     float gx = pitch;
-                    float gy = roll;
-                    float gz = -yaw;
+                    float gy = -roll;
+                    float gz = yaw;
                     String mode = axisMode;
                     if ("flip_lr".equals(mode)) { gy = -gy; gz = -gz; }
                     else if ("flip_yaw".equals(mode)) { gz = -gz; }
