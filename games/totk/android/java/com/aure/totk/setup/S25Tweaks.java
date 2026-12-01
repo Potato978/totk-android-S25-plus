@@ -99,6 +99,10 @@ final class S25Tweaks {
                 "Auto: Switch 2 controller via Joycon2Android (127.0.0.1:26760), falls back to phone gyro",
                 new String[]{"Auto (DSU -> Phone)", "DSU Controller Only", "Phone Gyro Only"},
                 new String[]{"", "dsu", "phone"}));
+        entries.add(new Entry("TOTK_GYRO_DSU_AXIS", "DSU Gyro Axis Override",
+                "Flip left/right or pitch without rebuilding if a controller's DSU axes feel backwards",
+                new String[]{"Normal (Fixed)", "Flip Left/Right (Yaw+Roll)", "Flip Yaw Only", "Flip Roll Only", "Flip Pitch"},
+                new String[]{"", "flip_lr", "flip_yaw", "flip_roll", "flip_pitch"}));
 
         for (Entry e : entries) {
             String cur = existing.getOrDefault(e.key, "");

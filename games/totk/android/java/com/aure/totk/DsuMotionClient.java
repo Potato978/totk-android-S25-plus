@@ -22,6 +22,8 @@ public final class DsuMotionClient {
 
     private volatile boolean running;
     private volatile long lastPacketMs;
+    private volatile String axisMode = "";
+    void setAxisMode(String mode) { this.axisMode = mode == null ? "" : mode; }
     private Thread thread;
     private DatagramSocket socket;
     private boolean reportedLive;
@@ -150,13 +152,19 @@ public final class DsuMotionClient {
 
                     if (!Float.isFinite(dsuAx) || !Float.isFinite(pitch)) continue;
 
-                    // Eden/Yuzu DSU -> TotK Native MotionAxes frame (x=right, y=forward, z=up; flat z=-1g)
+                    // Joycon2Android / Cemuhook DSU -> TotK Native MotionAxes frame (x=right, y=forward, z=up; flat z=-1g)
+                    // Right-handed rule: +X=pitch up, +Y=roll right (+roll), +Z=yaw left (-yaw).
                     float ax = dsuAx;
                     float ay = -dsuAz;
                     float az = dsuAy;
                     float gx = pitch;
-                    float gy = -roll;
+                    float gy = roll;
                     float gz = -yaw;
+                    String mode = axisMode;
+                    if ("flip_lr".equals(mode)) { gy = -gy; gz = -gz; }
+                    else if ("flip_yaw".equals(mode)) { gz = -gz; }
+                    else if ("flip_roll".equals(mode)) { gy = -gy; }
+                    else if ("flip_pitch".equals(mode)) { gx = -gx; }
 
                     lastPacketMs = SystemClock.elapsedRealtime();
                     if (!reportedLive) {

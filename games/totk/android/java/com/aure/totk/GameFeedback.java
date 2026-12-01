@@ -116,7 +116,7 @@ final class GameFeedback implements SensorEventListener, InputManager.InputDevic
         }
     }
 
-    private String readGyroSource() {
+    private String readEnvKey(String key) {
         try {
             java.io.File env = new java.io.File(activity.getFilesDir(), "game/totk.env");
             if (env.isFile()) {
@@ -124,13 +124,13 @@ final class GameFeedback implements SensorEventListener, InputManager.InputDevic
                     String line = raw.trim();
                     if (line.isEmpty() || line.startsWith("#")) continue;
                     int eq = line.indexOf('=');
-                    if (eq > 0 && "TOTK_GYRO_SOURCE".equals(line.substring(0, eq).trim())) {
+                    if (eq > 0 && key.equals(line.substring(0, eq).trim())) {
                         return line.substring(eq + 1).trim().toLowerCase(java.util.Locale.ROOT);
                     }
                 }
             }
         } catch (Throwable ignored) {}
-        String v = System.getenv("TOTK_GYRO_SOURCE");
+        String v = System.getenv(key);
         return v == null ? "" : v.trim().toLowerCase(java.util.Locale.ROOT);
     }
 
@@ -166,7 +166,8 @@ final class GameFeedback implements SensorEventListener, InputManager.InputDevic
             quarterTurns = display == null ? 0 : display.getRotation();
             SensorManager source = padSensors != null ? padSensors : activity.getSystemService(SensorManager.class);
             String name = padSensors != null ? sensorName : "this device";
-            String gyroSrc = readGyroSource();
+            String gyroSrc = readEnvKey("TOTK_GYRO_SOURCE");
+            dsu.setAxisMode(readEnvKey("TOTK_GYRO_DSU_AXIS"));
             boolean useDsu = !"phone".equals(gyroSrc);
             boolean useLocal = !"dsu".equals(gyroSrc);
             if (!resumed) { dsu.stop(); stopSensors(); }
