@@ -86,7 +86,7 @@ else
   PATCHES := runtime/game_patches.c
 endif
 
-RUNTIME_C := runtime/loader.c runtime/game_data.c $(PATCHES) runtime/world_survey.c runtime/game_slot.c runtime/services.c runtime/romfs.c \
+RUNTIME_C := runtime/loader.c runtime/game_data.c $(PATCHES) runtime/world_survey.c runtime/game_slot.c runtime/services.c runtime/romfs.c runtime/restbl.c \
   runtime/threads.c runtime/frame_timeline.c runtime/frame_fence.c runtime/hle_stack.c runtime/gfx_bridge.c runtime/account.c runtime/input.c runtime/hid_feedback.c \
   runtime/motion_fusion.c runtime/autoload.c runtime/gfx_probe.c runtime/memory_probe.c runtime/shared_font.c runtime/ipc.c \
   runtime/audio_renderer.c runtime/audio_mixer.c runtime/audio_reverb.c runtime/audio_effects.c runtime/fs_host.c \
@@ -156,6 +156,10 @@ ifneq ($(VPX),)
   COMMON += -I$(VPX)/include
   VPX_LIB := $(VPX)/lib/libvpx.a
 endif
+ifneq ($(ZSTD_PREFIX_ANDROID),)
+  COMMON += -I$(ZSTD_PREFIX_ANDROID)/include -DTOTK_HAVE_ZSTD=1
+  ZSTD_LIB := $(ZSTD_PREFIX_ANDROID)/lib/libzstd.a
+endif
 WARN := -std=gnu11 -Wall -Wno-format -Wno-misleading-indentation -Wno-unused-function
 COMPAT := -I$(TOTK)/android/compat/include -include $(TOTK)/android/compat/include/darwin_compat.h -I$(TOTK)/third_party/d2r_gfx/host
 
@@ -195,14 +199,14 @@ $(OBJ)/gfx/%.S.o: $(TOTK)/%.S $(DEV_BUILD_STAMP)
 
 # -rdynamic: the NVN layer and the host-stack wrappers name host functions with dladdr in diagnostics.
 $(OUT)/totk-native: $(RUNTIME_O) $(GFX_O)
-	$(CC) -pie -rdynamic $(PGO_LDFLAGS) -o $@ $^ $(OPUS_LIB) $(VPX_LIB) $(PLATFORM_LIBS)
+	$(CC) -pie -rdynamic $(PGO_LDFLAGS) -o $@ $^ $(OPUS_LIB) $(VPX_LIB) $(ZSTD_LIB) $(PLATFORM_LIBS)
 	@echo "built $@ ($(TARGET), $(VERSION), GPU $(GPU)$(if $(PGO_ID), PGO $(PGO_ID)))"
 
 # libtotk.map exports the NativeActivity/JNI entrypoints and GameHold's exact JNI methods only;
 # the remaining runtime symbols bind inside the library.
 $(OUT)/libtotk.so: $(RUNTIME_O) $(GFX_O) $(TOTK)/android/libtotk.map $(TOTK)/android/Makefile
 	@rm -f $(OBJ)/rt/frontend_android.c.o; $(CC) $(WARN) $(COMMON) -c $(TOTK)/runtime/frontend_android.c -o $(OBJ)/rt/frontend_android.c.o   # the build time in the log is this link's
-	$(CC) -shared $(PGO_LDFLAGS) -Wl,--build-id=sha1 -Wl,--version-script=$(TOTK)/android/libtotk.map -Wl,--no-undefined -Wl,-soname,libtotk.so -o $@ $(RUNTIME_O) $(GFX_O) $(OPUS_LIB) $(VPX_LIB) $(PLATFORM_LIBS) -landroid
+	$(CC) -shared $(PGO_LDFLAGS) -Wl,--build-id=sha1 -Wl,--version-script=$(TOTK)/android/libtotk.map -Wl,--no-undefined -Wl,-soname,libtotk.so -o $@ $(RUNTIME_O) $(GFX_O) $(OPUS_LIB) $(VPX_LIB) $(ZSTD_LIB) $(PLATFORM_LIBS) -landroid
 	@echo "built $@ ($(TARGET), $(VERSION), GPU $(GPU), app$(if $(PGO_ID), PGO $(PGO_ID)))"
 # The app's libdl_android.so (android/apk/dl_android_stub.c): what the Vulkan driver's system dependencies get instead of
 # the platform's linker-namespace API.

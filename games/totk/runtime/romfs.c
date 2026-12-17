@@ -7,6 +7,10 @@
 #include "romfs_path.h"
 #include "host_os.h"   /* SHA-256: CommonCrypto on Darwin */
 #include "totk_drs.h"
+#include "restbl.h"
+#ifdef TOTK_HAVE_ZSTD
+#include <zstd.h>
+#endif
 #include "mod_runtime.h"
 #include "mod_romfs.h"
 #include "mod_romfs_settings.h"
@@ -401,6 +405,317 @@ static void managed_resolve(void) {
 /* TOTK_ROMFS_PATCHES (default extracted/<version>/romfs-patches; 0 = none); with a true-2K output bigger than 1920x1080
    also <TOTK_ROMFS_PATCHES_OUT, default extracted/<version>/romfs-patches-out>/<w>x<h> (the HeapDef sizes,
    scripts/make_output_res_overlay.py); then the player's mods in TOTK_ROMFS_MODS (0 = none). */
+
+#ifdef TOTK_HAVE_ZSTD
+/* Automatic ResourceSizeTable (RESTBL) merger for modded RomFS overlays.
+   Merges any mod-shipped table with the game's base table, raises entries for
+   enlarged/added mod files and inner SARC members of modded .pack.zs files,
+   and serves the merged table in memory wrapped in an RFC 8878 raw-block
+   zstd frame (so decompress-only libzstd.a is sufficient). */
+#define RESTBL_PACK_MAX (256u << 20)
+#define RESTBL_ZSTD_BLOCK (128u << 10)
+
+static int restbl_ends_with(const char *s, const char *suf) {
+ size_t sl = strlen(s), fl = strlen(suf);
+ return sl >= fl && !memcmp(s + sl - fl, suf, fl);
+}
+
+static int restbl_img_read(uint64_t offset, void *buf, size_t n) {
+ if (!n) return 1;
+ if (image_map) { memcpy(buf, image_map + offset, n); return 1; }
+ size_t done = 0;
+ while (done < n) {
+  ssize_t r = src_pread(image_fd, (uint8_t *)buf + done, n - done, (off_t)(offset + done));
+  if (r < 0 && errno == EINTR) continue;
+  if (r <= 0) return 0;
+  done += (size_t)r;
+ }
+ return 1;
+}
+
+static int restbl_ovl_read_prefix(const Overlay *o, uint8_t *buf, size_t n) {
+ if (n > o->size) return 0;
+ if (!n) return 1;
+ if (o->memory) { memcpy(buf, o->memory, n); return 1; }
+ int fd = o->managed ? mods_openat(o->rootfd, o->name, 0) : open(o->path, O_RDONLY | O_CLOEXEC);
+ if (fd < 0) return 0;
+ size_t done = 0;
+ while (done < n) {
+  ssize_t r = pread(fd, buf + done, n - done, (off_t)done);
+  if (r < 0 && errno == EINTR) continue;
+  if (r <= 0) { close(fd); return 0; }
+  done += (size_t)r;
+ }
+ close(fd);
+ return 1;
+}
+
+static uint8_t *restbl_ovl_read_all(const Overlay *o, size_t max_bytes, size_t *out_n) {
+ if (o->size > max_bytes) return NULL;
+ size_t sz = (size_t)o->size;
+ uint8_t *buf = malloc(sz ? sz : 1);
+ if (!buf) return NULL;
+ if (!restbl_ovl_read_prefix(o, buf, sz)) { free(buf); return NULL; }
+ *out_n = sz;
+ return buf;
+}
+
+static uint64_t restbl_img_content_size(uint64_t off, uint64_t size, const char *rel) {
+ if (!restbl_ends_with(rel, ".zs")) return size;
+ uint8_t head[18];
+ size_t n = size < sizeof(head) ? (size_t)size : sizeof(head);
+ if (!restbl_img_read(off, head, n)) return size;
+ unsigned long long c = ZSTD_getFrameContentSize(head, n);
+ return c == ZSTD_CONTENTSIZE_ERROR ? size : c == ZSTD_CONTENTSIZE_UNKNOWN ? size * 4 : (uint64_t)c;
+}
+
+static uint64_t restbl_ovl_content_size(const Overlay *o) {
+ if (!restbl_ends_with(o->name, ".zs")) return o->size;
+ uint8_t head[18];
+ size_t n = o->size < sizeof(head) ? (size_t)o->size : sizeof(head);
+ if (!restbl_ovl_read_prefix(o, head, n)) return o->size;
+ unsigned long long c = ZSTD_getFrameContentSize(head, n);
+ return c == ZSTD_CONTENTSIZE_ERROR ? o->size : c == ZSTD_CONTENTSIZE_UNKNOWN ? o->size * 4 : (uint64_t)c;
+}
+
+static Restbl *restbl_unpack(const void *z, size_t n) {
+ unsigned long long raw = ZSTD_getFrameContentSize(z, n);
+ if (raw == ZSTD_CONTENTSIZE_UNKNOWN || raw == ZSTD_CONTENTSIZE_ERROR || raw > (64u << 20)) return NULL;
+ uint8_t *d = malloc(raw ? (size_t)raw : 1);
+ size_t got = d ? ZSTD_decompress(d, (size_t)raw, z, n) : 0;
+ Restbl *t = (d && !ZSTD_isError(got) && got == raw) ? restbl_parse(d, (size_t)raw) : NULL;
+ free(d);
+ return t;
+}
+
+static uint8_t *restbl_zstd_raw_frame(const uint8_t *raw, size_t size, size_t *out_n) {
+ if (size > UINT32_MAX) return NULL;
+ size_t blocks = size ? (size - 1) / RESTBL_ZSTD_BLOCK + 1 : 1;
+ if (size > SIZE_MAX - 9 - 3 * blocks) return NULL;
+ size_t total = 9 + size + 3 * blocks;
+ uint8_t *out = malloc(total);
+ if (!out) return NULL;
+ /* RFC 8878 single-segment frame: magic + FHD 0xA0 (4B FCS, single-segment, no dict, no checksum). */
+ memcpy(out, "\x28\xb5\x2f\xfd\xa0", 5);
+ out[5] = (uint8_t)(size & 0xffu);
+ out[6] = (uint8_t)((size >> 8) & 0xffu);
+ out[7] = (uint8_t)((size >> 16) & 0xffu);
+ out[8] = (uint8_t)((size >> 24) & 0xffu);
+ size_t pos = 9, done = 0;
+ do {
+  size_t n = size - done;
+  if (n > RESTBL_ZSTD_BLOCK) n = RESTBL_ZSTD_BLOCK;
+  uint32_t hdr = ((uint32_t)n << 3) | (done + n == size ? 1u : 0u);
+  out[pos++] = (uint8_t)(hdr & 0xffu);
+  out[pos++] = (uint8_t)((hdr >> 8) & 0xffu);
+  out[pos++] = (uint8_t)((hdr >> 16) & 0xffu);
+  if (n) memcpy(out + pos, raw + done, n);
+  pos += n;
+  done += n;
+ } while (done < size);
+ *out_n = total;
+ return out;
+}
+
+typedef struct { ZSTD_DDict *dict[4]; unsigned id[4]; int n; ZSTD_DCtx *dctx; } RestblPacks;
+
+static uint8_t *restbl_pack_unpack(RestblPacks *ps, const void *z, size_t n, size_t *out_n) {
+ unsigned long long raw = ZSTD_getFrameContentSize(z, n);
+ unsigned id = ZSTD_getDictID_fromFrame(z, n);
+ ZSTD_DDict *dd = NULL;
+ for (int i = 0; i < ps->n; i++)
+  if (ps->id[i] == id) dd = ps->dict[i];
+ if (raw == ZSTD_CONTENTSIZE_UNKNOWN || raw == ZSTD_CONTENTSIZE_ERROR || raw > RESTBL_PACK_MAX || (id && !dd) || !ps->dctx)
+  return NULL;
+ uint8_t *d = malloc(raw ? (size_t)raw : 1);
+ size_t got = !d ? 0 : dd ? ZSTD_decompress_usingDDict(ps->dctx, d, (size_t)raw, z, n, dd)
+                          : ZSTD_decompressDCtx(ps->dctx, d, (size_t)raw, z, n);
+ if (!d || ZSTD_isError(got) || got != raw) { free(d); return NULL; }
+ *out_n = (size_t)raw;
+ return d;
+}
+
+static void restbl_pack_dict_add(const char *name, const uint8_t *data, size_t size, void *ctx) {
+ RestblPacks *ps = ctx;
+ ZSTD_DDict *dd = ps->n < 4 && restbl_ends_with(name, ".zsdic") ? ZSTD_createDDict(data, size) : NULL;
+ if (!dd) return;
+ ps->dict[ps->n] = dd;
+ ps->id[ps->n++] = ZSTD_getDictID_fromDDict(dd);
+}
+
+static int restbl_packs_open(RestblPacks *ps) {
+ ps->dctx = ZSTD_createDCtx();
+ if (!ps->dctx) return 0;
+ uint64_t zi = lower("Pack/ZsDic.pack.zs");
+ if (zi >= file_count || strcmp(entry_name(entry(zi)), "Pack/ZsDic.pack.zs")) return 0;
+ uint8_t *z = NULL; size_t zn = 0;
+ for (size_t k = 0; k < noverlay; k++) {
+  if (overlays[k].index == zi) { z = restbl_ovl_read_all(&overlays[k], 32u << 20, &zn); break; }
+ }
+ if (!z) {
+  Entry e = entry(zi);
+  if (e.size <= (32u << 20)) {
+   z = malloc(e.size ? (size_t)e.size : 1);
+   if (z && restbl_img_read(e.offset, z, (size_t)e.size)) zn = (size_t)e.size;
+   else { free(z); z = NULL; }
+  }
+ }
+ size_t rn = 0;
+ uint8_t *raw = z ? restbl_pack_unpack(ps, z, zn, &rn) : NULL;
+ int ok = raw && restbl_sarc_each(raw, rn, restbl_pack_dict_add, ps) && ps->n;
+ free(z);
+ free(raw);
+ return ok;
+}
+
+static void restbl_packs_close(RestblPacks *ps) {
+ for (int i = 0; i < ps->n; i++) ZSTD_freeDDict(ps->dict[i]);
+ if (ps->dctx) ZSTD_freeDCtx(ps->dctx);
+}
+
+typedef struct { const char *pack; int lines; } RestblPackNote;
+static void restbl_pack_note(const char *key, uint32_t was, uint32_t now, void *ctx) {
+ RestblPackNote *pn = ctx;
+ if (pn->lines++ < 16)
+  fprintf(stderr, "[totk] RomFS: restbl %s in %s: %u -> %u\n", key, pn->pack, was, now);
+}
+
+static int restbl_packs_raise_all(Restbl *out, const Restbl *base, int *packs_out) {
+ RestblPacks ps = {0};
+ int raised = 0, opened = 0, bad = 0, lines = 0;
+ *packs_out = 0;
+ for (size_t k = 0; k < noverlay; k++) {
+  const Overlay *o = &overlays[k];
+  if (!restbl_ends_with(o->name, ".pack.zs")) continue;
+  if (!opened++ && !restbl_packs_open(&ps)) {
+   fprintf(stderr, "[totk] RomFS: Pack/ZsDic.pack.zs unavailable; pack members keep base entries\n");
+   break;
+  }
+  size_t zn = 0, mn = 0, on = 0;
+  uint8_t *z = restbl_ovl_read_all(o, RESTBL_PACK_MAX, &zn);
+  uint8_t *mod = z ? restbl_pack_unpack(&ps, z, zn, &mn) : NULL;
+  free(z);
+  uint8_t *orig = NULL;
+  if (mod && o->index != ADDED) {
+   Entry e = entry(o->index);
+   if (e.size <= RESTBL_PACK_MAX) {
+    uint8_t *g = malloc(e.size ? (size_t)e.size : 1);
+    if (g && restbl_img_read(e.offset, g, (size_t)e.size))
+     orig = restbl_pack_unpack(&ps, g, (size_t)e.size, &on);
+    free(g);
+   }
+  }
+  RestblPackNote pn = {o->name, lines};
+  int r = mod ? restbl_pack_raise(out, base, mod, mn, orig, on, restbl_pack_note, &pn) : -1;
+  if (r < 0 && bad++ < 4)
+   fprintf(stderr, "[totk] RomFS: %s could not be unpacked as a SARC pack\n", o->name);
+  lines = pn.lines;
+  if (r > 0) { raised += r; (*packs_out)++; }
+  free(mod);
+  free(orig);
+ }
+ if (lines > 16) fprintf(stderr, "[totk] RomFS: restbl raised %d more pack member entries\n", lines - 16);
+ restbl_packs_close(&ps);
+ return raised;
+}
+
+static void restbl_overlay_init(int has_mods) {
+ if (!has_mods || !noverlay) return;
+ static const char prefix[] = "System/Resource/ResourceSizeTable.Product.";
+ static const char suffix[] = ".Nin_NX_NVN.rsizetable.zs";
+ uint64_t gi = UINT64_MAX;
+ for (uint64_t i = lower(prefix); i < file_count; i++) {
+  const char *name = entry_name(entry(i));
+  if (strncmp(name, prefix, sizeof(prefix) - 1)) break;
+  if (restbl_ends_with(name, suffix)) gi = i;
+ }
+ if (gi == UINT64_MAX) return;
+ const char *restbl_rel = entry_name(entry(gi));
+ uint64_t t0 = runtime_now_ns();
+ Entry ge = entry(gi);
+ uint8_t *gz = ge.size <= (64u << 20) ? malloc(ge.size ? (size_t)ge.size : 1) : NULL;
+ Restbl *base = NULL, *out = NULL;
+ if (gz && restbl_img_read(ge.offset, gz, (size_t)ge.size)) {
+  base = restbl_unpack(gz, (size_t)ge.size);
+  out = restbl_unpack(gz, (size_t)ge.size);
+ }
+ free(gz);
+ if (!base || !out) {
+  fprintf(stderr, "[totk] RomFS: cannot unpack base %s; mod files may fail to load\n", restbl_rel);
+  restbl_free(base); restbl_free(out);
+  return;
+ }
+ size_t served_idx = SIZE_MAX;
+ int merged = 0, raised = 0, estimated = 0;
+ for (size_t k = 0; k < noverlay; k++) {
+  if (overlays[k].index == gi) {
+   served_idx = k;
+   size_t zn = 0;
+   uint8_t *z = restbl_ovl_read_all(&overlays[k], 64u << 20, &zn);
+   Restbl *shipped = z ? restbl_unpack(z, zn) : NULL;
+   free(z);
+   if (shipped) {
+    merged += restbl_merge(out, base, shipped);
+    restbl_free(shipped);
+   }
+  }
+ }
+ for (size_t k = 0; k < noverlay; k++) {
+  const Overlay *o = &overlays[k];
+  if (o->index == gi) continue;
+  char key[4200];
+  restbl_key(o->name, key, sizeof(key));
+  int mc = restbl_ends_with(o->name, ".mc");
+  uint64_t now = restbl_ovl_content_size(o);
+  uint32_t entry_size = 0, want = 0;
+  if (o->index != ADDED) {
+   if (!restbl_get(base, key, &entry_size)) continue;
+   Entry e = entry(o->index);
+   uint64_t was = mc ? e.size : restbl_img_content_size(e.offset, e.size, o->name);
+   want = restbl_grow(key, entry_size, was, now, mc);
+  } else {
+   want = restbl_estimate(key, mc ? now * 8 : now);
+   if (want) estimated++;
+  }
+  if (want && restbl_raise(out, key, want)) raised++;
+ }
+ int packs = 0;
+ int members = restbl_packs_raise_all(out, base, &packs);
+ restbl_free(base);
+ if (!merged && !raised && !members) {
+  restbl_free(out);
+  fprintf(stderr, "[totk] RomFS: resource size table: mod files fit base entries (%.0f ms)\n", (runtime_now_ns() - t0) / 1e6);
+  return;
+ }
+ size_t rn = 0, zn = 0;
+ uint8_t *raw = restbl_write(out, &rn);
+ restbl_free(out);
+ uint8_t *z = raw ? restbl_zstd_raw_frame(raw, rn, &zn) : NULL;
+ free(raw);
+ if (!z) {
+  fprintf(stderr, "[totk] RomFS: cannot frame merged resource size table\n");
+  return;
+ }
+ if (served_idx != SIZE_MAX) {
+  overlays[served_idx].memory = z;
+  overlays[served_idx].size = zn;
+ } else {
+  if (noverlay == overlay_cap) {
+   overlay_cap = overlay_cap ? overlay_cap * 2 : 16;
+   overlays = realloc(overlays, overlay_cap * sizeof(*overlays));
+   need(overlays != NULL, "RomFS overlay table");
+  }
+  char *copy = strdup("restbl-merged"), *name = strdup(restbl_rel);
+  need(copy && name, "RESTBL overlay path copy");
+  overlays[noverlay++] = (Overlay){.index = gi, .size = zn, .path = copy, .name = name, .memory = z};
+ }
+ fprintf(stderr, "[totk] RomFS: resource size table (%s): %d merged, %d raised (%d added estimated), %d pack members in %d packs -> %zu bytes (%.0f ms)\n",
+         restbl_rel, merged, raised, estimated, members, packs, zn, (runtime_now_ns() - t0) / 1e6);
+}
+#else
+static void restbl_overlay_init(int has_mods) { (void)has_mods; }
+#endif
+
 static void overlay_init(const char *romfs_dir) {
  const char *dir=getenv("TOTK_ROMFS_PATCHES");if(!dir||strcmp(dir,"0"))overlay_load(dir?dir:"extracted/" TOTK_GAME_DIR "/romfs-patches",0);
  /* A scene bigger than 1600x900 (TOTK_RENDER_RES, 1.4.3) grows the same heaps: its overlay is <w>x<h>-scene-<sw>x<sh>. */
@@ -413,6 +728,7 @@ static void overlay_init(const char *romfs_dir) {
    runtime_fail("HeapDef overlay for this output / scene size missing (see the line above)");}
   overlay_load(d,1);}
  ModPlan *plan=runtime_mods_plan();
+ int has_mods=0;
  if(!plan->vanilla&&plan->managed){
   managed_builtins=mods_romfs_active(".",mods_process_env,NULL);
   for(size_t k=0;k<plan->count;k++)if(!plan->items[k].patch&&!plan->items[k].subsdk){
@@ -422,10 +738,12 @@ static void overlay_init(const char *romfs_dir) {
    const char *slash=planpath?strrchr(planpath,'/'):NULL;
    need(slash&&snprintf(stable,sizeof stable,"%.*s/%s",(int)(slash-planpath),planpath,overlay_managed->path)<(int)sizeof stable,"[mods] RomFS stable root path");
    overlay_load(stable,1);
+   has_mods=1;
   }
   overlay_managed=NULL;managed_resolve();
- }else if(!plan->vanilla){const char *mods=getenv("TOTK_ROMFS_MODS");if(mods&&*mods&&strcmp(mods,"0"))overlay_load(mods,0);}
+ }else if(!plan->vanilla){const char *mods=getenv("TOTK_ROMFS_MODS");if(mods&&*mods&&strcmp(mods,"0")){size_t before=noverlay;overlay_load(mods,0);if(noverlay>before)has_mods=1;}}
  drs_init(romfs_dir);
+ restbl_overlay_init(has_mods);
  added_init();
  if(noverlay)qsort(overlays,noverlay,sizeof(*overlays),overlay_order);
  for(size_t k=1;k<noverlay;k++)if(overlays[k].index==overlays[k-1].index){
