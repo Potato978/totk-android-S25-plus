@@ -1177,11 +1177,14 @@ public final class SetupActivity extends Activity implements SetupService.Listen
         LinearLayout row = Widgets.row(this);
         row.addView(new Widgets.Icon(this, icon, Theme.TEXT), Widgets.size(30, 30));
         TextView text = Theme.text(this, title, true, 30, Theme.TEXT);
+        text.setSingleLine(true); text.setEllipsize(TextUtils.TruncateAt.END);
+        text.setMaxWidth(Theme.u(chipText == null ? 1680 : 720));
         row.addView(text, Widgets.margins(Widgets.size(-2, -2), 18, 0, 0, 0));
         board.put(row, 60, 94, Widgets.Board.WRAP, Widgets.Board.WRAP, Widgets.Board.START, Widgets.Board.CENTER);
         board.put(new Widgets.Rule(this, false, Theme.RULE), 60, 150, 1800, 9);
         if (chipText == null) return null;
         Widgets.Chip chip = new Widgets.Chip(this).set(chipKind, chipText);
+        chip.setMaxWidth(Theme.u(1040));
         board.put(chip, 1860, 94, Widgets.Board.WRAP, Widgets.Board.WRAP, Widgets.Board.END, Widgets.Board.CENTER);
         return chip;
     }
@@ -1289,7 +1292,9 @@ public final class SetupActivity extends Activity implements SetupService.Listen
         TextView h2 = Theme.text(this, Strings.MAIN_MENU, true, 22, Theme.TEXT3);
         h2.setLetterSpacing(.28f);
         menuPanel.addView(h2, Widgets.margins(Widgets.size(-1, -2), 6, 6, 0, 22));
-        ScrollView menuScroll = new ScrollView(this); LinearLayout menu = Widgets.column(this);
+        menuPanel.setClipChildren(true);
+        ScrollView menuScroll = new ScrollView(this); menuScroll.setClipToPadding(false);
+        LinearLayout menu = Widgets.column(this); menu.setPadding(Theme.u(8), Theme.u(4), Theme.u(8), Theme.u(4));
         menuScroll.addView(menu); menuPanel.addView(menuScroll, new LinearLayout.LayoutParams(-1, 0, 1));
         File driver = gameFile("driver.so");
         String driverText = driver.isFile() ? Strings.DRIVER_CUSTOM_SHORT + Inputs.prefs(this).getString("driverName", "driver.so") : Strings.DRIVER_BUNDLED_SHORT;
@@ -1311,7 +1316,7 @@ public final class SetupActivity extends Activity implements SetupService.Listen
         homeItem(menu, "home:data", "data", Strings.GAME_DATA, missing ? StorageLocation.label(this) + " · " + Strings.NOT_AVAILABLE
                 : Strings.dataSummary(Strings.size(dataBytes()), SettingsStore.secondaryDisplay(this),
                         install.done("companion"), install.artOutdated(), install.done("shaders")), v -> go(Screen.DATA), 88, 8);
-        homeItem(menu, "home:mods", "data", Strings.MODS, ModManager.catalog.stream().filter(ModStore.Mod::enabled).count() + " enabled · " + Strings.MODS_NEXT, v -> mods().open(), 72, 4);
+        homeItem(menu, "home:mods", "data", Strings.MODS, ModManager.catalog.stream().filter(ModStore.Mod::enabled).count() + " enabled · " + Strings.MODS_NEXT, v -> mods().open(), 88, 8);
         homeItem(menu, "home:vanilla", "play", Strings.MODS_VANILLA, Strings.MODS_VANILLA_HINT, v -> startWithoutMods(), 88, 8);
         homeItem(menu, "home:s25", "gfx", "S25+ Tweaks & QoL", "Wind/HDR fix, DeX keep-running, aspect ratio, DSU gyro & log", v -> S25Tweaks.show(this), 88, 8);
         homeItem(menu, "home:about", "about", Strings.ABOUT, Strings.ABOUT_HINT, v -> go(Screen.ABOUT), 88, 0);
@@ -1732,7 +1737,9 @@ public final class SetupActivity extends Activity implements SetupService.Listen
         InstallState install = InstallState.read(this);
         boolean installed = install.installed();
         Widgets.Panel listPanel = panel(80, 186, 1040, 720, false, 28, 24);
-        ScrollView dataScroll = new ScrollView(this); LinearLayout list = Widgets.column(this);
+        listPanel.setClipChildren(true);
+        ScrollView dataScroll = new ScrollView(this); dataScroll.setClipToPadding(false);
+        LinearLayout list = Widgets.column(this); list.setPadding(Theme.u(8), Theme.u(4), Theme.u(8), Theme.u(4));
         dataScroll.addView(list); listPanel.addView(dataScroll, new LinearLayout.LayoutParams(-1, 0, 1));
         Widgets.Row installedRow = dataRow(list, "installed", Strings.INSTALLED, installed ? Strings.setupFormat(install.setupVersion(), install.route()) : Strings.NOT_INSTALLED,
                 installed ? Strings.size(dataBytes()) + " · " + Strings.VERIFIED : Strings.NOT_INSTALLED, installed ? Theme.ZONAI : Theme.AMBER, null);
@@ -2585,7 +2592,11 @@ public final class SetupActivity extends Activity implements SetupService.Listen
         } catch (PackageManager.NameNotFoundException impossible) { }
         InstallState install = InstallState.read(this);
         String version = Strings.version(appVersion, appCode);
-        Widgets.Panel list = panel(80, 186, 1040, 720, false, 28, 28);
+        Widgets.Panel aboutPanel = panel(80, 186, 1040, 720, false, 28, 28);
+        aboutPanel.setClipChildren(true);
+        ScrollView aboutScroll = new ScrollView(this); aboutScroll.setClipToPadding(false);
+        LinearLayout list = Widgets.column(this); list.setPadding(Theme.u(8), Theme.u(4), Theme.u(8), Theme.u(4));
+        aboutScroll.addView(list); aboutPanel.addView(aboutScroll, new LinearLayout.LayoutParams(-1, 0, 1));
         Widgets.Row versionRow = listRow(list, "about:version", Strings.VERSION_ROW, version, 92, 18);
         Widgets.Row licencesRow = listRow(list, "about:licences", Strings.LICENCES_ROW, Strings.LICENCES_HINT, 92, 18);
         licencesRow.setOnClickListener(v -> go(Screen.LICENSES));

@@ -93,14 +93,14 @@ final class ModScreens {
         for (int i = 0; i < body.getChildCount(); i++) if (body.getChildAt(i).isFocusable()) return body.getChildAt(i);
         return null;
     }
-    private TextView text(LinearLayout body, String text, int color) { TextView view = Theme.paragraph(activity, text, 21, color); body.addView(view, Widgets.margins(Widgets.size(-1, -2), 0, 8, 0, 12)); return view; }
+    private TextView text(LinearLayout body, String text, int color) { TextView view = Theme.paragraph(activity, text, 20, color); body.addView(view, Widgets.margins(Widgets.size(-1, -2), 0, 4, 0, 8)); return view; }
     private Widgets.Row row(LinearLayout body, String tag, String label, String hint, Runnable action) {
-        Widgets.Row row = new Widgets.Row(activity, label, hint, 26, 18); row.setTag(tag); row.setOnClickListener(v -> action.run());
+        Widgets.Row row = new Widgets.Row(activity, label, hint, 25, 17); row.setTag(tag); row.setOnClickListener(v -> action.run());
         row.label.setSingleLine(false); row.label.setEllipsize(null); row.hint.setSingleLine(false); row.hint.setEllipsize(null);
-        row.setPadding(row.getPaddingLeft(), Theme.u(12), row.getPaddingRight(), Theme.u(12));
-        row.setMinimumHeight(Math.max(Theme.u(104), (int) Math.ceil(48 * activity.getResources().getDisplayMetrics().density)));
+        row.setPadding(row.getPaddingLeft(), Theme.u(8), row.getPaddingRight(), Theme.u(8));
+        row.setMinimumHeight(Math.max(Theme.u(78), (int) Math.ceil(44 * activity.getResources().getDisplayMetrics().density)));
         row.setContentDescription(label + ". " + hint);
-        body.addView(row, Widgets.margins(Widgets.size(-1, -2), 0, 0, 0, 10)); return row;
+        body.addView(row, Widgets.margins(Widgets.size(-1, -2), 0, 0, 0, 6)); return row;
     }
     private void guarded(Widgets.Row row, Runnable action) { host.gate(row, action); }
     private void checkable(View view, boolean checked, String role) {
@@ -233,7 +233,7 @@ final class ModScreens {
     }
     private static String summary(ModStore.Mod mod) {
         String kinds = String.valueOf(mod.data.getOrDefault("kind", ""));
-        return (mod.enabled() ? Strings.MODS_ON : Strings.MODS_OFF) + " · " + (kinds.contains("romfs") ? Strings.MODS_FILES + " · " : "") + (kinds.contains("patches") ? Strings.MODS_PATCHES + " · " : "") + Strings.bytes(mod.bytes());
+        return (mod.enabled() ? Strings.MODS_ON : Strings.MODS_OFF) + " · " + (kinds.contains("romfs") ? Strings.MODS_FILES + " · " : "") + (kinds.contains("patches") ? Strings.MODS_PATCHES + " · " : "") + (kinds.contains("subsdk") ? "Native plugins · " : "") + Strings.bytes(mod.bytes());
     }
     private void master(LinearLayout body, ModStore.Mod mod, Runnable action) {
         Widgets.Row toggleRow = row(body, "mod:enable:" + mod.id, Strings.MODS_ENABLE + mod.name(), mod.enabled() ? Strings.MODS_ON : Strings.MODS_OFF, action);
@@ -330,7 +330,14 @@ final class ModScreens {
         }
         int start = page(body, "candidates", pack.candidates.size(), 1);
         for (int i = start; i < Math.min(start + 1, pack.candidates.size()); i++) { ModPackage.Candidate c = pack.candidates.get(i);
-            name(body, c.mod); text(body, summary(c.mod), Theme.TEXT2); optionControls(body, c.mod, true);
+            name(body, c.mod); text(body, summary(c.mod), Theme.TEXT2);
+            List<Object> subs = c.mod.subsdks();
+            if (!subs.isEmpty()) {
+                List<String> slots = new ArrayList<>();
+                for (Object s : subs) slots.add(ModFiles.string(ModFiles.object(s), "slot"));
+                text(body, "Native ARM64 plugins (exefs): " + String.join(", ", slots), Theme.ZONAI);
+            }
+            optionControls(body, c.mod, true);
             row(body, "mods:import-enable:" + c.mod.id, (c.mod.enabled() ? "☑ " : "☐ ") + Strings.MODS_ENABLE + c.mod.name(), Strings.MODS_NEXT, () -> { c.mod.data.put("enabled", !c.mod.enabled()); host.refresh(); });
         }
         if (!pack.unsupported.isEmpty()) {
@@ -339,10 +346,12 @@ final class ModScreens {
         }
         text(body, Strings.MODS_SAVE_RISK + "\n" + Strings.MODS_COMPANION_WARNING, Theme.AMBER);
         row(body, "mods:reviewed", (reviewedWarnings ? "☑ " : "☐ ") + Strings.MODS_REVIEWED, Strings.MODS_WHOLE_FILES, () -> { reviewedWarnings = !reviewedWarnings; host.refresh(); });
-        row(body, "mods:install", Strings.MODS_INSTALL, Strings.MODS_INSTALL_HINT, () -> {
+        boolean canInstall = reviewedWarnings && (pack.unsupported.isEmpty() || filesOnly);
+        Widgets.Row installRow = row(body, "mods:install", Strings.MODS_INSTALL, Strings.MODS_INSTALL_HINT, () -> {
             if (!reviewedWarnings || !pack.unsupported.isEmpty() && !filesOnly) { host.message(Strings.MODS_REVIEW_REQUIRED); return; }
             work(() -> ModManager.install(activity, filesOnly));
         });
+        installRow.dimmed(!canInstall);
         row(body, "mods:safety-inputs", Strings.MODS_SAFETY_INPUTS, Strings.MODS_SAFETY_INPUTS_HINT, host::safetyInputs);
         row(body, "mods:discard", Strings.CANCEL, Strings.MODS_CANCEL_HINT, () -> work(() -> ModManager.discard(activity)));
     }

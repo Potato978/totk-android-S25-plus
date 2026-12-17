@@ -15,7 +15,7 @@ final class ModImport {
     static boolean required(String path) {
         String p = path.toLowerCase(Locale.ROOT);
         return p.endsWith(".tkcl") || p.contains("/cheats/") || p.startsWith("cheats/") || p.endsWith(".tkch") || p.endsWith(".nso") || p.endsWith(".npdm")
-                || p.endsWith(".dll") || p.endsWith(".exe") || p.endsWith(".sh") || p.endsWith(".bat") || p.endsWith(".so") || p.endsWith(".nro");
+                || p.endsWith(".dll") || p.endsWith(".exe") || p.endsWith(".so") || p.endsWith(".nro");
     }
     static final class Entry {
         final String path, sha; final long bytes;
