@@ -659,20 +659,16 @@ static void run_core_module_init(unsigned i,unsigned step,unsigned total) {
  fprintf(stderr,"[totk] ENTER %s DT_INIT\n",modules[i].name);
  ((void(*)(void))(modules[i].base+modules[i].init))();
  uint32_t state;memcpy(&state,modules[i].base+modules[i].ctor_flag,4);
+ if(state!=2)fprintf(stderr,"[totk] %s DT_INIT unexpected state=%u\n",modules[i].name,state);
  need(state==2,"DT_INIT deferred or skipped constructors");
  fprintf(stderr,"[totk] RETURN %s DT_INIT state=%u init_array_count=%llu\n",modules[i].name,state,(unsigned long long)(modules[i].init_size/8));
 }
 static void module_inits(void) {
  fprintf(stderr,"[totk] SDK startup returned; running module constructors\n");
- if(runtime_subsdk_count()>0){
-  /* Switch rtld order: sdk -> subsdk[9..1] plugins -> subsdk0 -> main. */
-  run_core_module_init(2,1,(unsigned)NM);
-  mod_subsdk_run_inits();
-  run_core_module_init(1,2,(unsigned)NM);
-  run_core_module_init(0,3,(unsigned)NM);
-  return;
- }
+ /* Keep upstream core init order (main -> subsdk0 -> sdk) so sdk DT_INIT never defers,
+    then run subsdk[9..1] plugin DT_INITs before nnMain starts. */
  for(unsigned i=0;i<NM;i++)run_core_module_init(i,i+1,(unsigned)NM);
+ if(runtime_subsdk_count()>0)mod_subsdk_run_inits();
 }
 void runtime_startup_checkpoint(uintptr_t caller) {
  if(!getenv("TOTK_VERIFY_STARTUP"))return;
