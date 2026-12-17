@@ -64,6 +64,11 @@ uint8_t *runtime_module_base(const char *name);   /* runtime/loader.c: "main", "
 uint64_t runtime_module_permission(uint64_t address,uint64_t size,unsigned permission);
 uint64_t runtime_module_lock_permission(uint64_t address,uint64_t size,unsigned mask,unsigned attribute);
 int runtime_module_query(uint64_t address,uint64_t *base,uint64_t *size,unsigned *state,unsigned *permission,unsigned *attribute);
+unsigned runtime_subsdk_count(void);
+int runtime_subsdk_query_memory(uint64_t address,uint64_t *base,uint64_t *size,unsigned *state,unsigned *permission,unsigned *attribute);
+uint64_t runtime_subsdk_map_process_memory(uint64_t dst,uint32_t proc,uint64_t src,uint64_t size);
+uint64_t runtime_subsdk_unmap_process_memory(uint64_t dst,uint32_t proc,uint64_t src,uint64_t size);
+uint64_t runtime_subsdk_set_process_memory_permission(uint32_t proc,uint64_t addr,uint64_t size,unsigned perm);
 void runtime_oe_push_message(uint32_t message);
 void hle_bind_system_event(void *event, int autoclear);
 uint64_t runtime_svc(unsigned num, uint64_t *regs, const char *module, uint64_t offset);

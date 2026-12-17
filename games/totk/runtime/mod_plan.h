@@ -14,10 +14,10 @@ typedef void (*ModDigest)(const void *,size_t,char out[65]);
 typedef int (*ModFileDigest)(int,size_t,char out[65]);
 typedef struct {const char *code,*mod_id,*file,*owner,*message,*source;uint64_t offset,length;} ModError;
 typedef struct {
-    int patch,fd;char *id,*path,*digest,*format,*build;
+    int patch,subsdk,fd;char *id,*path,*digest,*format,*build,*slot;
     uint8_t *bytes;size_t size;
 } ModPlanItem;
-typedef struct {char *text;char revision[65];int managed,vanilla,rootfd;ModPlanItem *items;size_t count,npatch,nroot;} ModPlan;
+typedef struct {char *text;char revision[65];int managed,vanilla,rootfd;ModPlanItem *items;size_t count,npatch,nroot,nsubsdk;} ModPlan;
 static inline const char *mods_error(ModError *e,const char *code,const ModPlanItem *it,const char *message) {
     *e=(ModError){.code=code,.mod_id=it?it->id:"",.file=it?it->path:"",.owner="",.message=message,.source=it?it->path:""};return message;
 }
@@ -104,19 +104,30 @@ static inline const char *mods_plan_read(const char *path,int missing_ok,ModFile
     if(itemcap>MOD_PLAN_ITEMS)return mods_error(e,"plan_limit",NULL,"too many launch records");
     if(!itemcap)return NULL;
     p->items=calloc(itemcap,sizeof *p->items);if(!p->items)return mods_error(e,"memory",NULL,"out of memory");
-    unsigned mods=0;const char *ids[256];
+    unsigned mods=0;const char *ids[256];unsigned subsdk_slots=0;
     for(line=end+1;*line;line=end+1) {
         end=strchr(line,'\n');*end=0;if((size_t)(end-line)>8192||p->count==itemcap)return mods_error(e,"plan_limit",NULL,"too many or oversized launch records");
-        unsigned nf=mods_fields(line,f,7);int patch=!strcmp(f[0],"patch");
-        if((patch?nf!=6:nf!=4)||(!patch&&strcmp(f[0],"romfs")))return mods_error(e,"plan_record",NULL,"unknown/malformed launch record");
-        ModPlanItem *it=&p->items[p->count++];*it=(ModPlanItem){.fd=-1,.patch=patch,.id=f[1],.path=f[2],.digest=f[3],.format=patch?f[4]:NULL,.build=patch?f[5]:NULL};
+        unsigned nf=mods_fields(line,f,7);int patch=!strcmp(f[0],"patch"),subsdk=!strcmp(f[0],"subsdk");
+        if((patch?nf!=6:subsdk?nf!=5:nf!=4)||(!patch&&!subsdk&&strcmp(f[0],"romfs")))return mods_error(e,"plan_record",NULL,"unknown/malformed launch record");
+        ModPlanItem *it=&p->items[p->count++];*it=(ModPlanItem){.fd=-1,.patch=patch,.subsdk=subsdk,.id=f[1],.path=f[2],.digest=f[3],.format=patch?f[4]:NULL,.build=patch?f[5]:NULL,.slot=subsdk?f[4]:NULL};
         if(!mods_id_ok(it->id)||!mods_path_ok(it->path)||strncmp(it->path,it->id,strlen(it->id))||it->path[strlen(it->id)]!='/')return mods_error(e,"plan_path",it,"payload path escapes its mod ID");
         if(strlen(it->digest)!=64||!mods_unhex(it->digest,64,dummy,32))return mods_error(e,"plan_digest",it,"invalid payload digest");
         if(patch&&((strcmp(it->format,"ips")&&strcmp(it->format,"ips32")&&strcmp(it->format,"pchtxt"))||!mods_build_id(it->build,dummy)))return mods_error(e,"patch_identity",it,"unsupported patch format or incomplete build ID");
+        if(subsdk){
+            if(strlen(it->slot)!=7||memcmp(it->slot,"subsdk",6)||it->slot[6]<'1'||it->slot[6]>'9')return mods_error(e,"subsdk_identity",it,"invalid subsdk plugin slot");
+            unsigned bit=1u<<(unsigned)(it->slot[6]-'1');
+            if(subsdk_slots&bit)return mods_error(e,"subsdk_conflict",it,"duplicate subsdk plugin slot across enabled mods");
+            subsdk_slots|=bit;
+        }
         unsigned at=0;while(at<mods&&strcmp(ids[at],it->id))at++;
         if(at==mods){if(mods==256)return mods_error(e,"plan_limit",it,"more than 256 mods");ids[mods++]=it->id;}
-        it->fd=mods_openat(p->rootfd,it->path,!patch);if(it->fd<0)return mods_error(e,"payload_io",it,"selected payload missing or unsafe symlink/component");
-        if(!patch){int mf=mods_openat(it->fd,"manifest.tsv",0);int ok=mf>=0&&mods_hash_fd(mf,it->digest,1u<<30,hash);if(mf>=0)close(mf);if(!ok)return mods_error(e,"manifest_digest",it,"selected manifest missing or changed");if(++p->nroot>MOD_PLAN_ROOTS)return mods_error(e,"plan_limit",it,"more than 1024 content roots");}
+        it->fd=mods_openat(p->rootfd,it->path,!patch&&!subsdk);if(it->fd<0)return mods_error(e,"payload_io",it,"selected payload missing or unsafe symlink/component");
+        if(subsdk){
+            uint8_t magic[4]={0};
+            if(pread(it->fd,magic,4,0)!=4||memcmp(magic,"NSO0",4))return mods_error(e,"subsdk_format",it,"selected subsdk plugin is not a valid NSO0 binary");
+            if(!mods_hash_fd(it->fd,it->digest,16u<<20,hash))return mods_error(e,"subsdk_digest",it,"selected subsdk plugin missing, changed, or exceeds 16 MiB");
+            if(++p->nsubsdk>9u)return mods_error(e,"plan_limit",it,"more than 9 subsdk plugins");
+        } else if(!patch){int mf=mods_openat(it->fd,"manifest.tsv",0);int ok=mf>=0&&mods_hash_fd(mf,it->digest,1u<<30,hash);if(mf>=0)close(mf);if(!ok)return mods_error(e,"manifest_digest",it,"selected manifest missing or changed");if(++p->nroot>MOD_PLAN_ROOTS)return mods_error(e,"plan_limit",it,"more than 1024 content roots");}
         else p->npatch++;
     }
     return NULL;

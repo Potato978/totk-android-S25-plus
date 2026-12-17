@@ -77,7 +77,7 @@ final class ModPackage implements Closeable {
         return new Candidate(new ModStore.Mod(ModFiles.map("schema", 1L, "id", id, "revision", 1L, "titleId", ModStore.TITLE, "gameVersion", ModStore.VERSION,
                 "name", name.substring(0, Math.min(name.length(), 256)), "version", null, "source", ModFiles.map("name", source, "url", null, "sha256", null), "enabled", true, "order", 0L,
                 "kind", new ArrayList<>(), "chosenOptions", new LinkedHashMap<>(), "chosenPatches", new ArrayList<>(), "sizeBytes", 0L, "fileCount", 0L,
-                "importedAt", SaveManager.isoTime(System.currentTimeMillis()), "optionGroups", new ArrayList<>(), "romfsRoots", new ArrayList<>(), "patches", new ArrayList<>(), "warnings", new ArrayList<>())));
+                "importedAt", SaveManager.isoTime(System.currentTimeMillis()), "optionGroups", new ArrayList<>(), "romfsRoots", new ArrayList<>(), "patches", new ArrayList<>(), "subsdks", new ArrayList<>(), "warnings", new ArrayList<>())));
     }
     private static String localId(String path) { return "o-" + ModFiles.sha(path).substring(0, 24); }
     private void addOption(Candidate c, String scope, String prefix) throws IOException {
@@ -131,7 +131,8 @@ final class ModPackage implements Closeable {
     private void classifyUnsupported() {
         for (String path : session.unsupported) if (required(path)) unsupported.add(path);
         for (ModImport.Entry entry : session.files) {
-            if (entry.path.contains("/exefs/") || entry.path.startsWith("exefs/") || entry.path.contains("exefs_patches/")) if (!ModImport.patch(entry.path)) unsupported.add(entry.path);
+            boolean inExefs = entry.path.contains("/exefs/") || entry.path.startsWith("exefs/");
+            if (inExefs || entry.path.contains("exefs_patches/")) if (!ModImport.patch(entry.path) && !(inExefs && ModImport.subsdk(entry.path))) unsupported.add(entry.path);
             if (entry.path.toLowerCase(Locale.ROOT).endsWith(".tkcl")) unsupported.add(entry.path);
         }
     }
@@ -166,7 +167,7 @@ final class ModPackage implements Closeable {
         }
         try (ModBaseImage base = hasRomfs ? new ModBaseImage(store.game, cancel) : null) {
             for (Candidate c : candidates) {
-                File target = new File(session.staging, c.mod.id); ModFiles.mkdir(target); List<Object> roots = ModFiles.list(c.mod.data.get("romfsRoots")), patches = c.mod.patches(); long size = 0, count = 0;
+                File target = new File(session.staging, c.mod.id); ModFiles.mkdir(target); List<Object> roots = ModFiles.list(c.mod.data.get("romfsRoots")), patches = c.mod.patches(), subsdks = c.mod.subsdks(); long size = 0, count = 0;
                 for (Map.Entry<String, String> source : c.sources.entrySet()) {
                     String prefix = source.getValue().isEmpty() ? "" : source.getValue() + "/"; Map<String, ModImport.Entry> byPath = new TreeMap<>(ModFiles.UTF8); File authored = null;
                     for (ModImport.Entry entry : content.getOrDefault(source.getValue(), Collections.emptyList())) {
@@ -178,6 +179,17 @@ final class ModPackage implements Closeable {
                             String local = source.getKey() + (rel.startsWith("exefs/") ? "/" + rel : "/exefs/" + rel); File from = ModFiles.child(session.raw, entry.path), to = ModFiles.child(target, local); ModFiles.mkdir(to.getParentFile());
                             Map<String, Object> inspected = store.nativeApi.inspect(store.game, from); inspected.put("path", local); inspected.put("sha256", entry.sha); inspected.put("bytes", entry.bytes); inspected.put("module", "main"); inspected.put("defaultSelected", false);
                             if (!inspected.containsKey("errors")) inspected.put("errors", new ArrayList<>()); patches.add(inspected); session.move(from, to); size += entry.bytes; count++;
+                        } else if (rel.startsWith("exefs/") && ModImport.subsdk(rel) && rel.indexOf('/', 6) < 0) {
+                            if (subsdks.size() == 9) throw new ModFiles.Invalid("subsdk_limit", "At most 9 subsdk plugins per mod");
+                            if (entry.bytes < 0x100 || entry.bytes > 16L << 20) throw new ModFiles.Invalid("subsdk_format", rel + " size out of range for an NSO0 plugin");
+                            String local = source.getKey() + "/" + rel; File from = ModFiles.child(session.raw, entry.path), to = ModFiles.child(target, local); ModFiles.mkdir(to.getParentFile());
+                            byte[] magic = new byte[4];
+                            try (InputStream in = Files.newInputStream(from.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                                if (in.read(magic) != 4 || magic[0] != 'N' || magic[1] != 'S' || magic[2] != 'O' || magic[3] != '0') throw new ModFiles.Invalid("subsdk_format", rel + " is not a valid NSO0 binary");
+                            }
+                            session.move(from, to);
+                            subsdks.add(ModFiles.map("path", local, "slot", rel.substring(6), "sha256", entry.sha, "bytes", entry.bytes));
+                            size += entry.bytes; count++;
                         }
                     }
                     if (!byPath.isEmpty()) {
@@ -199,19 +211,21 @@ final class ModPackage implements Closeable {
                     }
                 }
                 patches.sort(Comparator.comparing(p -> String.valueOf(((Map<?, ?>) p).get("path")), ModFiles.UTF8));
+                subsdks.sort(Comparator.comparing(s -> String.valueOf(((Map<?, ?>) s).get("path")), ModFiles.UTF8));
                 // Inferred groups without a sufficient base require an explicit preview selection.
                 boolean baseSufficient = false; for (Object r : roots) if ("base/romfs".equals(ModFiles.object(r).get("path"))) baseSufficient = true;
                 for (Object p : patches) if (((String) ModFiles.object(p).get("path")).startsWith("base/exefs/") && Boolean.TRUE.equals(ModFiles.object(p).get("matchesGame"))) baseSufficient = true;
+                for (Object s : subsdks) if (((String) ModFiles.object(s).get("path")).startsWith("base/exefs/")) baseSufficient = true;
                 for (Object g : c.mod.groups()) { Map<String, Object> group = ModFiles.object(g); if (c.inferredGroups.contains(group.get("id")) && !baseSufficient) group.put("minSelected", 1L); }
                 List<Map<String, Object>> matching = new ArrayList<>(); for (Object p : patches) { Map<String, Object> row = ModFiles.object(p); if (Boolean.TRUE.equals(row.get("matchesGame")) && ModFiles.list(row.get("errors")).isEmpty()) matching.add(row); }
-                if (roots.isEmpty() && matching.isEmpty()) {
+                if (roots.isEmpty() && matching.isEmpty() && subsdks.isEmpty()) {
                     c.mod.data.put("enabled", false); ModFiles.list(c.mod.data.get("warnings")).add("No usable patch for this build. This mod stays inactive until compatible content is selected.");
                 }
                 // One patch per root defaults on; several matching files in a root need explicit selection.
                 Map<String, List<Map<String, Object>>> perRoot = new HashMap<>(); for (Map<String, Object> p : matching) { String path = (String) p.get("path"); perRoot.computeIfAbsent(path.substring(0, path.indexOf("/exefs/")), key -> new ArrayList<>()).add(p); }
                 if (session.defaultPatches) for (List<Map<String, Object>> set : perRoot.values()) if (set.size() == 1) { Map<String, Object> p = set.get(0); p.put("defaultSelected", true); ModFiles.list(c.mod.data.get("chosenPatches")).add(p.get("path")); }
-                c.mod.data.put("sizeBytes", size); c.mod.data.put("fileCount", count); List<Object> kinds = ModFiles.list(c.mod.data.get("kind")); if (!roots.isEmpty()) kinds.add("romfs"); if (!patches.isEmpty()) kinds.add("patches");
-                ModFiles.atomic(new File(target, "inventory.json"), ModFiles.json(ModFiles.map("schema", 1L, "romfsRoots", roots, "patches", patches, "files", count, "bytes", size))); syncTree(target);
+                c.mod.data.put("sizeBytes", size); c.mod.data.put("fileCount", count); List<Object> kinds = ModFiles.list(c.mod.data.get("kind")); if (!roots.isEmpty()) kinds.add("romfs"); if (!patches.isEmpty()) kinds.add("patches"); if (!subsdks.isEmpty()) kinds.add("subsdk");
+                ModFiles.atomic(new File(target, "inventory.json"), ModFiles.json(ModFiles.map("schema", 1L, "romfsRoots", roots, "patches", patches, "subsdks", subsdks, "files", count, "bytes", size))); syncTree(target);
             }
         }
         prepared = true;
@@ -264,7 +278,7 @@ final class ModPackage implements Closeable {
             Map<String, Object> existingResult = store.preflight(existing, false, cancel, progress);
             if (!Boolean.TRUE.equals(existingResult.get("ok"))) return existingResult;
             StringBuilder combined = new StringBuilder(text);
-            for (String line : store.plan(existing, false).split("\n")) if (line.startsWith("patch\t")) {
+            for (String line : store.plan(existing, false).split("\n")) if (line.startsWith("patch\t") || line.startsWith("subsdk\t")) {
                 String[] fields = line.split("\t"); File from = ModFiles.child(store.root, fields[2]), to = ModFiles.child(session.staging, fields[2]); ModFiles.mkdir(to.getParentFile());
                 if (!to.exists()) {
                     try { Files.createLink(to.toPath(), from.toPath()); }
@@ -289,10 +303,10 @@ final class ModPackage implements Closeable {
         if (all.size() + candidates.size() > 256) throw new ModFiles.Invalid("too_many", "At most 256 mods");
         for (Candidate c : candidates) {
             cancel.check(); if (filesOnly) {
-                c.mod.data.put("chosenPatches", new ArrayList<>()); c.mod.data.put("patches", new ArrayList<>()); ModFiles.list(c.mod.data.get("warnings")).add("Imported game files only. Required unsupported components were omitted; this mod may not work.");
+                c.mod.data.put("chosenPatches", new ArrayList<>()); c.mod.data.put("patches", new ArrayList<>()); c.mod.data.put("subsdks", new ArrayList<>()); ModFiles.list(c.mod.data.get("warnings")).add("Imported game files only. Required unsupported components were omitted; this mod may not work.");
                 ModFiles.object(c.mod.data.get("source")).put("gameFilesOnly", true);
                 long keptBytes = 0, keptFiles = 0; for (Object r : ModFiles.list(c.mod.data.get("romfsRoots"))) { Map<String, Object> root = ModFiles.object(r); keptBytes += ModFiles.number(root, "bytes"); keptFiles += ModFiles.number(root, "files"); }
-                c.mod.data.put("sizeBytes", keptBytes); c.mod.data.put("fileCount", keptFiles); ModFiles.list(c.mod.data.get("kind")).remove("patches");
+                c.mod.data.put("sizeBytes", keptBytes); c.mod.data.put("fileCount", keptFiles); ModFiles.list(c.mod.data.get("kind")).remove("patches"); ModFiles.list(c.mod.data.get("kind")).remove("subsdk");
                 for (String local : c.sources.keySet()) ModFiles.delete(ModFiles.child(new File(session.staging, c.mod.id), local + "/exefs"));
             }
             if (ModFiles.number(c.mod.data, "fileCount") == 0) throw new ModFiles.Invalid("no_content", "No complete game files remain after omitting unsupported code");
@@ -301,7 +315,7 @@ final class ModPackage implements Closeable {
             if (!replacing) c.mod.data.put("order", (long) (all.size() + added.size()));
             added.add(c.mod); ids.add(c.mod.id);
             File folder = new File(session.staging, c.mod.id);
-            ModFiles.atomic(new File(folder, "inventory.json"), ModFiles.json(ModFiles.map("schema", 1L, "romfsRoots", c.mod.data.get("romfsRoots"), "patches", c.mod.data.get("patches"), "files", c.mod.data.get("fileCount"), "bytes", c.mod.data.get("sizeBytes"))));
+            ModFiles.atomic(new File(folder, "inventory.json"), ModFiles.json(ModFiles.map("schema", 1L, "romfsRoots", c.mod.data.get("romfsRoots"), "patches", c.mod.data.get("patches"), "subsdks", c.mod.subsdks(), "files", c.mod.data.get("fileCount"), "bytes", c.mod.data.get("sizeBytes"))));
             ModFiles.atomic(new File(folder, "mod.json"), ModFiles.json(c.mod.data)); syncTree(folder);
         }
         cancel.check(); progress.update("Installing", 0, 0, "Finishing the atomic catalog transaction");

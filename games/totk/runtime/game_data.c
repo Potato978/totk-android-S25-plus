@@ -73,9 +73,10 @@ ModPlan *runtime_mods_plan(void) {
         if(vanilla&&!strcmp(vanilla,"1")){plan.vanilla=1;return &plan;}
         ModError error={0};
         if(mods_plan_read(getenv("TOTK_MODS_PLAN"),1,host_sha256_fd_hex,&plan,&error))runtime_mods_fail(&error);
-        if(plan.managed)fprintf(stderr,"[mods] code=plan_ready revision=%s roots=%zu patches=%zu\n",plan.revision,plan.nroot,plan.npatch);
+        if(plan.managed)fprintf(stderr,"[mods] code=plan_ready revision=%s roots=%zu patches=%zu subsdks=%zu\n",plan.revision,plan.nroot,plan.npatch,plan.nsubsdk);
         const char *dev=plan.managed?NULL:getenv("TOTK_PCHTXT");
-        mods_user_active=plan.count||(dev&&*dev&&strcmp(dev,"0"));
+        const char *dev_sub=plan.managed?NULL:getenv("TOTK_MOD_SUBSDKS");
+        mods_user_active=plan.count||(dev&&*dev&&strcmp(dev,"0"))||(dev_sub&&*dev_sub&&strcmp(dev_sub,"0"));
     }
     return &plan;
 }

@@ -26,6 +26,7 @@ final class ModStore {
         Mod copy() throws IOException { Mod copy = new Mod(ModFiles.object(ModFiles.parse(ModFiles.json(data)))); copy.recoveryQuarantined = recoveryQuarantined; return copy; }
         List<Object> groups() throws IOException { return ModFiles.list(data.get("optionGroups")); }
         List<Object> patches() throws IOException { return ModFiles.list(data.get("patches")); }
+        List<Object> subsdks() throws IOException { Object v = data.get("subsdks"); return v == null ? Collections.emptyList() : ModFiles.list(v); }
         List<String> roots() throws IOException {
             List<Map<String, Object>> choices = new ArrayList<>(); Map<String, Object> chosen = ModFiles.object(data.get("chosenOptions"));
             for (Object g : groups()) {
@@ -137,6 +138,16 @@ final class ModStore {
             if (!patches.add(path) || sep < 0 || !declared.contains(path.substring(0, sep))) throw new ModFiles.Invalid("metadata", "Undeclared or duplicate patch");
             digest(ModFiles.string(row, "sha256")); ModFiles.bool(row, "matchesGame"); ModFiles.list(row.get("errors")); ModFiles.list(row.get("intervals"));
             long size = ModFiles.number(row, "bytes"); if (size < 0 || size > 1 << 20 || ModFiles.number(row, "records") < 0) throw new ModFiles.Invalid("metadata", "Invalid patch inventory");
+            bytes += size; files++;
+        }
+        Set<String> subsdks = new HashSet<>();
+        if (mod.subsdks().size() > 9) throw new ModFiles.Invalid("metadata", "Too many subsdk plugins");
+        for (Object s : mod.subsdks()) {
+            Map<String, Object> row = ModFiles.object(s); String path = ModFiles.path(ModFiles.string(row, "path")); int sep = path.lastIndexOf("/exefs/");
+            String slot = ModFiles.string(row, "slot");
+            if (!subsdks.add(path) || sep < 0 || !declared.contains(path.substring(0, sep)) || !slot.matches("subsdk[1-9]")) throw new ModFiles.Invalid("metadata", "Undeclared or invalid subsdk plugin");
+            digest(ModFiles.string(row, "sha256"));
+            long size = ModFiles.number(row, "bytes"); if (size < 0x100 || size > 16L << 20) throw new ModFiles.Invalid("metadata", "Invalid subsdk inventory");
             bytes += size; files++;
         }
         if (!patches.containsAll(chosenPatches) || files != ModFiles.number(d, "fileCount") || bytes != ModFiles.number(d, "sizeBytes") || bytes > ModImport.MAX_BYTES) throw new ModFiles.Invalid("metadata", "Inventory totals or selected patches differ");
@@ -405,9 +416,11 @@ final class ModStore {
     }
     private static boolean committedInventory(Mod mod, File dir) {
         try {
-            return ModFiles.read(ModFiles.child(dir, "inventory.json")).equals(ModFiles.map("schema", 1L,
+            Map<String, Object> expected = ModFiles.map("schema", 1L,
                     "romfsRoots", mod.data.get("romfsRoots"), "patches", mod.data.get("patches"),
-                    "files", mod.data.get("fileCount"), "bytes", mod.data.get("sizeBytes")));
+                    "files", mod.data.get("fileCount"), "bytes", mod.data.get("sizeBytes"));
+            if (mod.data.containsKey("subsdks")) expected.put("subsdks", mod.data.get("subsdks"));
+            return ModFiles.read(ModFiles.child(dir, "inventory.json")).equals(expected);
         } catch (IOException invalid) { return false; /* Missing/malformed inventory cannot authorize deletion. */ }
     }
     void save(List<Mod> all) throws IOException {
@@ -651,6 +664,10 @@ final class ModStore {
             Map<String, Object> patch = ModFiles.object(value); File file = ModFiles.child(dir, ModFiles.string(patch, "path"));
             if (!Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS) || !ModFiles.sha(file, cancel).equals(ModFiles.string(patch, "sha256"))) throw new ModFiles.Invalid("patch", "Installed patch changed; replace or delete this mod");
         }
+        for (Object value : mod.subsdks()) {
+            Map<String, Object> subsdk = ModFiles.object(value); File file = ModFiles.child(dir, ModFiles.string(subsdk, "path"));
+            if (!Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS) || !ModFiles.sha(file, cancel).equals(ModFiles.string(subsdk, "sha256"))) throw new ModFiles.Invalid("subsdk", "Installed subsdk plugin changed; replace or delete this mod");
+        }
         Mod trial = mod.copy(); trial.recoveryQuarantined = false;
         Map<String, Object> result = preflight(List.of(trial), false, cancel, progress);
         if (!Boolean.TRUE.equals(result.get("ok"))) throw new ModFiles.Invalid("preflight", diagnosticsSummary(result, List.of(trial)));
@@ -658,7 +675,7 @@ final class ModStore {
         Files.deleteIfExists(new File(root, "active.txt").toPath()); ModFiles.syncDir(root);
     }
     String plan(List<Mod> mods, boolean vanilla) throws IOException {
-        StringBuilder body = new StringBuilder(); int roots = 0, files = 0; long patchBytes = 0, records = 0;
+        StringBuilder body = new StringBuilder(); int roots = 0, files = 0; long patchBytes = 0, records = 0; Set<String> usedSubsdks = new HashSet<>();
         if (!vanilla) {
             if (legacy()) throw new ModFiles.Invalid("legacy", "Review Existing manually installed mods before starting");
             if (mods.size() > 256) throw new ModFiles.Invalid("too_many", "At most 256 mods");
@@ -676,6 +693,11 @@ final class ModStore {
                         String format = ModFiles.string(row, "format"), bid = ModFiles.string(row, "buildId"); if (!Arrays.asList("ips", "ips32", "pchtxt").contains(format) || !bid.matches("[0-9a-fA-F]{64}")) throw new ModFiles.Invalid("patch", "Invalid patch identity");
                         patchBytes += ModFiles.number(row, "bytes"); records += ModFiles.number(row, "records"); if (patchBytes > 64L << 20 || records > 65536) throw new ModFiles.Invalid("patch_limit", "Selected set exceeds 64 MiB / 65,536 records");
                         body.append("patch\t").append(mod.id).append('\t').append(mod.id).append('/').append(path).append('\t').append(ModFiles.string(row, "sha256")).append('\t').append(format).append('\t').append(bid.toLowerCase(Locale.ROOT)).append('\n'); usable++;
+                    }
+                    for (Object s : mod.subsdks()) { Map<String, Object> row = ModFiles.object(s); String path = ModFiles.string(row, "path"); if (!path.startsWith(rootPath + "/exefs/")) continue;
+                        String slot = ModFiles.string(row, "slot"); if (!slot.matches("subsdk[1-9]")) throw new ModFiles.Invalid("subsdk", "Invalid subsdk slot: " + slot);
+                        if (!usedSubsdks.add(slot)) throw new ModFiles.Invalid("subsdk_conflict", mod.name() + ": duplicate " + slot + " plugin across enabled mods");
+                        body.append("subsdk\t").append(mod.id).append('\t').append(mod.id).append('/').append(path).append('\t').append(ModFiles.string(row, "sha256")).append('\t').append(slot).append('\n'); usable++;
                     }
                 }
                 // Choices can disable patches in an inactive root without erasing the saved preference.

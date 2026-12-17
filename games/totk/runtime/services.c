@@ -17,6 +17,8 @@
 #include <string.h>
 #include <sys/mman.h>
 #include "mprotect_stats.h"
+#include "guest_clock.h"
+#include "game_version.h"
 
 #include <time.h>
 #include <unistd.h>
@@ -270,6 +272,7 @@ void runtime_guest_resident(uint64_t *resident,uint64_t *dirty,uint64_t *compres
  region_pages(ALIAS_START,ALIAS_START+ALIAS_SIZE,resident,dirty,compressed);
 }
 static void host_diag_init(void) { fprintf(stderr,"[totk] native diagnostics initialized\n"); }
+static void host_display_version(void *out){if(!out)return;memset(out,0,16);snprintf((char *)out,16,"%s",TOTK_GAME_VERSION);}
 static void host_oe_init(void) { fprintf(stderr,"[totk] application environment: local macOS process\n"); }
 #ifdef GAME_BOTW
 void runtime_aoc_announce(void); int runtime_aoc_count(void); int runtime_aoc_list(int *out,int offset,int count);   /* aoc_romfs.c */
@@ -386,6 +389,7 @@ void *runtime_observer(const char *name) {
 void *runtime_override(const char *name) {
  static const struct {const char *name;void *fn;} entries[]={
   {"_ZN2nn2oe18GetDesiredLanguageEv",desired_language},
+  {"_ZN2nn2oe17GetDisplayVersionEPNS0_14DisplayVersionE",host_display_version},
   {"_ZN2nn2oe27SetPerformanceConfigurationENS0_15PerformanceModeEi",performance_config},
   {"_ZN2nn2oe15SetCpuBoostModeENS0_12CpuBoostModeE",cpu_boost},{"_ZN2nn2oe16GetOperationModeEv",operation_mode},{"_ZN2nn2oe18GetPerformanceModeEv",performance_mode},
   {"_ZN2nn2oe20SetFocusHandlingModeENS0_17FocusHandlingModeE",focus_mode},{"_ZN2nn2oe20GetCurrentFocusStateEv",focus_state},
@@ -440,6 +444,7 @@ uint64_t runtime_svc(unsigned num,uint64_t *r,const char *module,uint64_t offset
   /* AliasRegionExtraSize (18.0.0+): our alias reservation contains no
    * kernel-owned extension outside the range reported by ids 2 and 3. */
   case 28:value=0;break;
+  case 65001:value=0xFFFF8001ULL;break;   /* MesosphereCurrentProcess for exlaunch subsdk plugins */
   default:fprintf(stderr,"unknown GetInfo id %u\n",id);runtime_fail("GetInfo id not implemented");
   }
   r[0]=0;r[1]=value;return 0;
@@ -453,6 +458,7 @@ uint64_t runtime_svc(unsigned num,uint64_t *r,const char *module,uint64_t offset
   uintptr_t top;size_t stack;host_thread_stack(&top,&stack);
   if(addr>=top-stack&&addr<top){base=top-stack;size=stack;state=0xb;perm=3;}
   else if(addr>=(uintptr_t)heap&&addr<(uintptr_t)heap+heap_size){base=(uintptr_t)heap;size=heap_size;state=5;perm=3;}
+  else if(runtime_subsdk_query_memory(addr,&base,&size,&state,&perm,&attr)){}
   else if(addr>=(uintptr_t)low_space&&addr<(uintptr_t)low_space+LOW_SIZE){base=(uintptr_t)low_space;size=LOW_SIZE;if(addr<(uintptr_t)heap){size=(uintptr_t)heap-base;}else{base=(uintptr_t)heap+heap_size;size=(uintptr_t)low_space+LOW_SIZE-base;}}
   else if(addr>=(uintptr_t)low_space+LOW_SIZE&&addr<ALIAS_START){base=(uintptr_t)low_space+LOW_SIZE;size=ALIAS_START-base;state=0x10;perm=0;}   /* host-owned: Inaccessible */
   else if(!addr){base=0;size=ASLR_START;state=0;perm=0;}
@@ -485,6 +491,10 @@ uint64_t runtime_svc(unsigned num,uint64_t *r,const char *module,uint64_t offset
  case 0x26: {uint32_t result=0;if(r[1]&&r[2]>=4)memcpy(&result,(void *)(uintptr_t)r[1],4);fprintf(stderr,"[totk] guest Break reason=%llx result=%x\n",(unsigned long long)r[0],result);runtime_trace_guest(r[29],r[30]);if(r[0]&0x80000000ULL)return 0;runtime_fail("original SDK Break");}
  case 0x27: {size_t n=r[1];if(n>65536)runtime_fail("debug string too long");fwrite((void *)(uintptr_t)r[0],1,n,stderr);r[0]=0;return 0;}
  case 0x0b:{int64_t ns=(int64_t)r[0];if(ns>0){struct timespec t={ns/1000000000,ns%1000000000};nanosleep(&t,NULL);}r[0]=0;return 0;}
+ case 0x1e:r[0]=guest_clock_ns_to_ticks(runtime_now_ns());return r[0];
+ case 0x73:r[0]=runtime_subsdk_set_process_memory_permission((uint32_t)r[0],r[1],r[2],(unsigned)r[3]);return r[0];
+ case 0x74:r[0]=runtime_subsdk_map_process_memory(r[0],(uint32_t)r[1],r[2],r[3]);return r[0];
+ case 0x75:r[0]=runtime_subsdk_unmap_process_memory(r[0],(uint32_t)r[1],r[2],r[3]);return r[0];
  default:fprintf(stderr,"[totk] unimplemented SVC 0x%x at %s+%#llx\n",num,module,(unsigned long long)offset);if(num==0x1f)fprintf(stderr,"[totk] named port %.12s\n",(const char *)(uintptr_t)r[1]);runtime_trace_guest(r[29],r[30]);runtime_fail("system service not implemented");return 0;
  }
 }

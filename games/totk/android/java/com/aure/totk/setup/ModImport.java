@@ -83,12 +83,14 @@ final class ModImport {
             path = entry(path, false);
             if (files.size() == MAX_FILES || node.stat.st_size > MAX_BYTES - bytes) throw new ModFiles.Invalid("too_big", "Legacy import exceeds content limits");
             if (metadata(path) && node.stat.st_size > ModFiles.JSON_LIMIT || patch(path) && node.stat.st_size > 1 << 20) throw new ModFiles.Invalid("metadata", path + " exceeds 1 MiB");
+            if (subsdk(path) && node.stat.st_size > 16L << 20) throw new ModFiles.Invalid("subsdk_limit", path + " exceeds 16 MiB");
             MessageDigest sha = ModFiles.digest(); long size = 0;
             try (InputStream in = node.stream()) {
                 cancel.attach(in);
                 for (int n; (n = in.read(buffer)) != -1;) { cancel.check(); bytes += n; size += n; if (bytes > MAX_BYTES) throw new ModFiles.Invalid("too_big", path); sha.update(buffer, 0, n); progress.update("Checking legacy files", bytes, files.size(), path); }
             } finally { cancel.attach(null); }
             if (metadata(path) && size > ModFiles.JSON_LIMIT || patch(path) && size > 1 << 20) throw new ModFiles.Invalid("metadata", path + " exceeds 1 MiB");
+            if (subsdk(path) && size > 16L << 20) throw new ModFiles.Invalid("subsdk_limit", path + " exceeds 16 MiB");
             String digest = ModFiles.hex(sha.digest());
             File target = ModFiles.child(raw, canonical(path)); ModFiles.mkdir(target.getParentFile());
             boolean renamed = mover.move(source, target, node);
@@ -115,6 +117,7 @@ final class ModImport {
                     if ((bytes >>> 26) != ((bytes - n) >>> 26)) space();
                     if (take && metadata(path) && size > ModFiles.JSON_LIMIT) throw new ModFiles.Invalid("metadata", path + " exceeds 1 MiB");
                     if (take && patch(path) && size > 1 << 20) throw new ModFiles.Invalid("patch_limit", path + " exceeds 1 MiB");
+                    if (take && subsdk(path) && size > 16L << 20) throw new ModFiles.Invalid("subsdk_limit", path + " exceeds 16 MiB");
                     out.write(buffer, 0, n); sha.update(buffer, 0, n); crc.update(buffer, 0, n);
                     progress.update("Copying", bytes, files.size(), path);
                 }
@@ -128,6 +131,7 @@ final class ModImport {
     }
     static boolean metadata(String path) { return path.endsWith(".json") || path.endsWith(".tkproj"); }
     static boolean patch(String path) { String p = path.toLowerCase(Locale.ROOT); return p.endsWith(".ips") || p.endsWith(".ips32") || p.endsWith(".pchtxt"); }
+    static boolean subsdk(String path) { String name = path.contains("/") ? path.substring(path.lastIndexOf('/') + 1) : path; return name.matches("subsdk[1-9]"); }
     static boolean romfs(String name) { return name.equalsIgnoreCase("romfs") || name.equalsIgnoreCase("romfslite"); }
     static String layout(String name) { return romfs(name) ? name.toLowerCase(Locale.ROOT) : name.equalsIgnoreCase("exefs") ? "exefs" : name.equalsIgnoreCase("romfs_ext") ? "romfs_ext" : ""; }
     static int contentAt(String[] parts) {

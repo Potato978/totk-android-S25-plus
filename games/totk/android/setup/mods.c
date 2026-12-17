@@ -126,7 +126,7 @@ static int root_reuse(SetupCtx *c,const ModBase *base,const ModPlanItem *it,cons
 static const char *roots_check(SetupCtx *c,ModPlan *p,ModBase *base,const char *plan_path,const char *priv,unsigned active,ModFileChoice **choices,size_t *count,size_t *reused,ModError *e) {
     size_t cap=0;*choices=NULL;*count=0;
     for(size_t k=0;k<p->count;k++) {
-        ModPlanItem *it=&p->items[k];if(it->patch)continue;
+        ModPlanItem *it=&p->items[k];if(it->patch||it->subsdk)continue;
         char root[8200];const char *slash=strrchr(plan_path,'/');
         if(!slash||snprintf(root,sizeof root,"%.*s/%s",(int)(slash-plan_path),plan_path,it->path)>=(int)sizeof root)return mods_error(e,"plan_path",it,"root path too long");
         uint8_t saved[32];int reuse=root_reuse(c,base,it,root,priv,saved);if(reuse)(*reused)++;

@@ -415,7 +415,7 @@ static void overlay_init(const char *romfs_dir) {
  ModPlan *plan=runtime_mods_plan();
  if(!plan->vanilla&&plan->managed){
   managed_builtins=mods_romfs_active(".",mods_process_env,NULL);
-  for(size_t k=0;k<plan->count;k++)if(!plan->items[k].patch){
+  for(size_t k=0;k<plan->count;k++)if(!plan->items[k].patch&&!plan->items[k].subsdk){
    overlay_managed=&plan->items[k];overlay_priority=k;
    /* Proof keys use the stable plan-relative root, not descriptor numbering. */
    const char *planpath=getenv("TOTK_MODS_PLAN");char stable[8192];

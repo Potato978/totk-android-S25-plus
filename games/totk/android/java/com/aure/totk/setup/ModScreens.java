@@ -292,6 +292,7 @@ final class ModScreens {
         for (Object r : ModFiles.list(mod.data.get("romfsRoots"))) { Map<String, Object> row = ModFiles.object(r); String root = (String) row.get("path"); if (chosen.contains(root.substring(0, root.length() - 6))) { bytes += ModFiles.number(row, "bytes"); files += ModFiles.number(row, "files"); } }
         Set<Object> patches = new HashSet<>(ModFiles.list(mod.data.get("chosenPatches")));
         for (Object p : mod.patches()) { Map<String, Object> row = ModFiles.object(p); String path = (String) row.get("path"); if (patches.contains(path) && chosen.contains(path.substring(0, path.indexOf("/exefs/")))) { bytes += ModFiles.number(row, "bytes"); files++; } }
+        for (Object s : mod.subsdks()) { Map<String, Object> row = ModFiles.object(s); String path = (String) row.get("path"); if (chosen.contains(path.substring(0, path.indexOf("/exefs/")))) { bytes += ModFiles.number(row, "bytes"); files++; } }
         return new long[]{bytes, files};
     }
     private static String optionSummary(ModStore.Mod mod) throws IOException { int count = 0; for (Object ids : ModFiles.object(mod.data.get("chosenOptions")).values()) count += ModFiles.list(ids).size(); return count + Strings.MODS_SELECTED + ModFiles.list(mod.data.get("chosenPatches")).size() + Strings.MODS_PATCH_SELECTED; }

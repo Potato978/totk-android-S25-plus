@@ -118,20 +118,28 @@ static void *module_symbol(Module *m,const char *name) {
  }
  return NULL;
 }
+static void *mod_subsdk_lookup_symbol(const char *name);
+static uint8_t *mod_subsdk_module_base(const char *name);
+static int mod_subsdk_guest_code_pc(uint64_t pc);
+static int mod_subsdk_describe_address(uint64_t a,char *out,size_t n);
+static int mod_subsdk_trace_caller(uint64_t lr);
+static int mod_subsdk_dispatch(uint64_t ret,uint64_t *regs);
+static int mod_subsdk_module_offset(uint64_t pc,const char **name,uint64_t *off);
+static uint64_t mod_subsdk_image_bytes(void);
 void *runtime_symbol(const char *name) {
  for(unsigned i=0;i<NM;i++){void *p=module_symbol(&modules[i],name);if(p)return p;}
- return NULL;
+ return mod_subsdk_lookup_symbol(name);
 }
 /* The module table is filled at start (load_tables, map_module) on the boot thread, while other threads (the companion's
    JNI poll on the second screen) may already ask for a base: until it is published they get NULL, as before any load. */
 static int modules_published;
-uint8_t *runtime_module_base(const char *name){if(!__atomic_load_n(&modules_published,__ATOMIC_ACQUIRE))return NULL;for(unsigned i=0;i<NM;i++)if(!strcmp(modules[i].name,name))return modules[i].base;return NULL;}
+uint8_t *runtime_module_base(const char *name){if(!__atomic_load_n(&modules_published,__ATOMIC_ACQUIRE))return NULL;for(unsigned i=0;i<NM;i++)if(!strcmp(modules[i].name,name))return modules[i].base;return mod_subsdk_module_base(name);}
 /* Is pc in a module's original code (not in the patch area, where rewritten windows and gates are)? Called from a signal
    handler (threads.c, asynchronous preemption): only reads the module table. */
-int runtime_guest_code_pc(uint64_t pc){for(unsigned i=0;i<NM;i++){uint64_t b=(uintptr_t)modules[i].base;if(b&&pc>=b&&pc-b<modules[i].text_end)return 1;}return 0;}   /* BotW, and TOTK on Android */
+int runtime_guest_code_pc(uint64_t pc){for(unsigned i=0;i<NM;i++){uint64_t b=(uintptr_t)modules[i].base;if(b&&pc>=b&&pc-b<modules[i].text_end)return 1;}return mod_subsdk_guest_code_pc(pc);}   /* BotW, and TOTK on Android */
 /* Is pc in the game's own code (main), not in the SDK or other system modules? TOTK's preemption (threads.c) only
    switches threads there: the SDK's user-mode locks spin on cores the lock holder is expected to keep. */
-int runtime_game_code_pc(uint64_t pc){for(unsigned i=0;i<NM;i++){uint64_t b=(uintptr_t)modules[i].base;if(b&&pc>=b&&pc-b<modules[i].text_end)return !strcmp(modules[i].name,"main");}return 0;}
+int runtime_game_code_pc(uint64_t pc){for(unsigned i=0;i<NM;i++){uint64_t b=(uintptr_t)modules[i].base;if(b&&pc>=b&&pc-b<modules[i].text_end)return !strcmp(modules[i].name,"main");}return mod_subsdk_guest_code_pc(pc);}
 /* RELRO in newer SDKs protects relocated data after linking. Keep permissions at
  * the guest's 4 KiB granularity. A Darwin 16 KiB page receives the union of its
  * four guest permissions, so protecting an edge never removes access from an
@@ -200,12 +208,13 @@ int runtime_module_query(uint64_t address,uint64_t *base,uint64_t *size,unsigned
  }
  return 0;
 }
-void runtime_describe_address(uint64_t a,char *out,size_t n){for(unsigned i=0;i<NM;i++)if(a>=(uintptr_t)modules[i].base&&a<(uintptr_t)modules[i].base+modules[i].size){snprintf(out,n,"%s+0x%llx",modules[i].name,(unsigned long long)(a-(uintptr_t)modules[i].base));return;}Dl_info di;if(dladdr((void *)(uintptr_t)a,&di)&&di.dli_sname){snprintf(out,n,"%s+0x%llx",di.dli_sname,(unsigned long long)(a-(uintptr_t)di.dli_saddr));return;}snprintf(out,n,"0x%llx",(unsigned long long)a);}
+void runtime_describe_address(uint64_t a,char *out,size_t n){for(unsigned i=0;i<NM;i++)if(a>=(uintptr_t)modules[i].base&&a<(uintptr_t)modules[i].base+modules[i].size){snprintf(out,n,"%s+0x%llx",modules[i].name,(unsigned long long)(a-(uintptr_t)modules[i].base));return;}if(mod_subsdk_describe_address(a,out,n))return;Dl_info di;if(dladdr((void *)(uintptr_t)a,&di)&&di.dli_sname){snprintf(out,n,"%s+0x%llx",di.dli_sname,(unsigned long long)(a-(uintptr_t)di.dli_saddr));return;}snprintf(out,n,"0x%llx",(unsigned long long)a);}
 /* Guest frame-pointer chain. Guest threads run on guest stacks (not the host pthread stack), so frames are read with
    host_safe_read (a bad pointer ends the walk instead of faulting); the chain must grow upwards. */
 void runtime_trace_guest(uint64_t fp,uint64_t lr) {
  for(unsigned n=0;n<16;n++) {
   for(unsigned i=0;i<NM;i++)if(lr>=(uintptr_t)modules[i].base&&lr<(uintptr_t)modules[i].base+modules[i].size)fprintf(stderr,"[totk] caller %s+0x%llx\n",modules[i].name,(unsigned long long)(lr-(uintptr_t)modules[i].base));
+  mod_subsdk_trace_caller(lr);
   if(!fp||fp%8)break;uint64_t f[2];
   if(!host_safe_read(fp,f,16))break;
   lr=f[1];if(f[0]<=fp||f[0]-fp>(64u<<20))break;fp=f[0];
@@ -278,8 +287,8 @@ static void map_module(Module *m,const char *dir) {
  /* The main module gets one private, writable page after its rewritten image. The
     real-time frame-step patch reads its two floats from this page via ADRP. */
  m->size=page_up(m->file_size)+(!strcmp(m->name,"main")?0x4000:0);
- m->base=mmap(NULL,m->size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0);
- need(m->base!=MAP_FAILED,"map module");need(fread(m->base,1,m->file_size,f)==m->file_size,"read image");fclose(f);
+ if(m->base){need(runtime_mprotect(m->base,m->size,PROT_READ|PROT_WRITE,NVN_DIRTY_MP_MODULE)==0,"map module in arena");}
+ else{m->base=mmap(NULL,m->size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0);need(m->base!=MAP_FAILED,"map module");}need(fread(m->base,1,m->file_size,f)==m->file_size,"read image");fclose(f);
  char hex[65];host_sha256_hex(m->base,m->file_size,hex);
  need(!strcmp(hex,m->digest),"image SHA256 differs from verified rewrite");
  need(m->key_off%0x4000==0&&m->key_off+0x4000<=m->patch_off&&m->patch_off<m->size,"key and patch layout");
@@ -357,6 +366,7 @@ static unsigned expected_protection(const Module *m,uint64_t off) {
   (off<page_up(m->text_end)||off>=m->patch_off)?(PROT_READ|PROT_EXEC):
   ((off>=page_up(m->text_end)&&off<(m->data_off&~0x3fffULL))||off==m->key_off)?PROT_READ:(PROT_READ|PROT_WRITE);
 }
+#include "mod_subsdk.h"
 #if defined(__APPLE__)
 static void check_permissions(Module *m) {
  mach_vm_address_t a=(uintptr_t)m->base,end=a+m->size;
@@ -445,6 +455,7 @@ void runtime_dispatch(uint64_t ret,uint64_t *regs) {
    need(g->arg<31&&g->arg!=18,"timer target register");regs[g->arg]=guest_clock_ns_to_ticks(runtime_now_ns());__atomic_fetch_add(&timer_calls,1,__ATOMIC_RELAXED);return;}
   __atomic_fetch_add(&svc_calls,1,__ATOMIC_RELAXED);runtime_svc(g->arg,regs,modules[i].name,g->original);return;
  }
+ if(mod_subsdk_dispatch(ret,regs))return;
  runtime_fail("unknown gate return address");
 }
 /* Signal diagnostics use only stack buffers + write; no guest continuation. */
@@ -616,7 +627,7 @@ static void probe(void) {
 }
 int runtime_module_offset(uint64_t pc,const char **name,uint64_t *off) {
  for(unsigned i=0;i<NM;i++)if(pc>=(uintptr_t)modules[i].base&&pc<(uintptr_t)modules[i].base+modules[i].size){*name=modules[i].name;*off=pc-(uintptr_t)modules[i].base;return 1;}
- return 0;
+ return mod_subsdk_module_offset(pc,name,off);
 }
 uintptr_t runtime_frame_controller_return_pc(void) {
 #ifdef GAME_BOTW
@@ -640,12 +651,28 @@ int runtime_frame_end_sync2(uintptr_t s) {
  (void)s;return 0;
 #endif
 }
-uint64_t runtime_image_bytes(void) { uint64_t total=0;for(unsigned i=0;i<NM;i++)total+=modules[i].key_off;return page_up(total); }
+uint64_t runtime_image_bytes(void) { uint64_t total=0;for(unsigned i=0;i<NM;i++)total+=modules[i].key_off;total+=mod_subsdk_image_bytes();return page_up(total); }
 static void loader_ready(void) { fprintf(stderr,"[totk] rtld callback: modules linked\n"); }
+static void run_core_module_init(unsigned i,unsigned step,unsigned total) {
+ char detail[128];snprintf(detail,sizeof detail,TOTK_UI("运行 %s 游戏模块初始化代码（%u/%u）","Running the %s game module initializers (%u/%u)"),modules[i].name,step,total);
+ runtime_boot_status(TOTK_UI("初始化游戏模块","Initializing game modules"),detail);
+ fprintf(stderr,"[totk] ENTER %s DT_INIT\n",modules[i].name);
+ ((void(*)(void))(modules[i].base+modules[i].init))();
+ uint32_t state;memcpy(&state,modules[i].base+modules[i].ctor_flag,4);
+ need(state==2,"DT_INIT deferred or skipped constructors");
+ fprintf(stderr,"[totk] RETURN %s DT_INIT state=%u init_array_count=%llu\n",modules[i].name,state,(unsigned long long)(modules[i].init_size/8));
+}
 static void module_inits(void) {
  fprintf(stderr,"[totk] SDK startup returned; running module constructors\n");
- for(unsigned i=0;i<NM;i++){char detail[128];snprintf(detail,sizeof detail,TOTK_UI("运行 %s 游戏模块初始化代码（%u/%u）","Running the %s game module initializers (%u/%u)"),modules[i].name,i+1,(unsigned)NM);runtime_boot_status(TOTK_UI("初始化游戏模块","Initializing game modules"),detail);fprintf(stderr,"[totk] ENTER %s DT_INIT\n",modules[i].name);((void(*)(void))(modules[i].base+modules[i].init))();uint32_t state;memcpy(&state,modules[i].base+modules[i].ctor_flag,4);need(state==2,"DT_INIT deferred or skipped constructors");
- fprintf(stderr,"[totk] RETURN %s DT_INIT state=%u init_array_count=%llu\n",modules[i].name,state,(unsigned long long)(modules[i].init_size/8));}
+ if(runtime_subsdk_count()>0){
+  /* Switch rtld order: sdk -> subsdk[9..1] plugins -> subsdk0 -> main. */
+  run_core_module_init(2,1,(unsigned)NM);
+  mod_subsdk_run_inits();
+  run_core_module_init(1,2,(unsigned)NM);
+  run_core_module_init(0,3,(unsigned)NM);
+  return;
+ }
+ for(unsigned i=0;i<NM;i++)run_core_module_init(i,i+1,(unsigned)NM);
 }
 void runtime_startup_checkpoint(uintptr_t caller) {
  if(!getenv("TOTK_VERIFY_STARTUP"))return;
@@ -723,9 +750,13 @@ int main(int argc,char **argv) {
 #endif
  need(pthread_key_create(&environment_key,environment_destroy)==0,"thread environment key");
  load_tables();
+ mod_subsdk_prepare();
+ mod_subsdk_reserve_arena(modules,NM);
  for(unsigned i=0;i<NM;i++)map_module(&modules[i],argv[1]);
+ mod_subsdk_load_all();
  __atomic_store_n(&modules_published,1,__ATOMIC_RELEASE);
  for(unsigned i=0;i<NM;i++)relocate(&modules[i]);
+ mod_subsdk_relocate_all();
 #if defined(TOTK_GAME_V143)
  for(unsigned i=0;i<NM;i++)if(!strcmp(modules[i].name,"main"))runtime_mods_apply(&modules[i],argv[1]);
 #endif
@@ -735,5 +766,6 @@ int main(int argc,char **argv) {
 #endif
  verify_identity(!strcmp(argv[2],"probe-identity-negative"));
  for(unsigned i=0;i<NM;i++){seal(&modules[i]);check_permissions(&modules[i]);}
+ mod_subsdk_seal_all();
  if(!strcmp(argv[2],"probe-gpu-pool-retire")||!strcmp(argv[2],"probe-gpu-tex-slots")||!strcmp(argv[2],"probe-gpu-arg-epoch")||!strcmp(argv[2],"probe-gpu-anomaly")||!strcmp(argv[2],"probe-gpu-vertex-streams")||!strcmp(argv[2],"probe-gpu-layer-merge")||!strcmp(argv[2],"probe-gpu-cube-merge")||!strcmp(argv[2],"probe-gpu-texture-retire")||!strcmp(argv[2],"probe-gpu-linear-rt")||!strcmp(argv[2],"probe-gpu-storage-view")||!strcmp(argv[2],"probe-gpu-compressed-alias")||!strcmp(argv[2],"probe-gpu-upload-batch")||!strcmp(argv[2],"probe-gpu-ds-clear")||!strcmp(argv[2],"probe-gpu-ub-rename")||!strcmp(argv[2],"probe-gpu-ubo-snapshot")||!strcmp(argv[2],"probe-gpu-drv-c0")||!strcmp(argv[2],"probe-gpu-dispatch-chain")||!strcmp(argv[2],"probe-gpu-copy-alias")||!strcmp(argv[2],"probe-gpu-srgb-view")||!strcmp(argv[2],"probe-gpu-depth-output"))runtime_gpu_path_probe(argv[2]);else if(!strcmp(argv[2],"probe-memory"))runtime_memory_probe();else if(!strcmp(argv[2],"probe-gfx"))runtime_gfx_probe(0);else if(!strcmp(argv[2],"probe-vpool"))runtime_vpool_probe();else if(!strcmp(argv[2],"probe-gpu-widen")||!strcmp(argv[2],"probe-gpu-blockrt")||!strcmp(argv[2],"probe-gpu-midclear")||!strcmp(argv[2],"probe-gpu-winding")||!strcmp(argv[2],"probe-gpu-tile"))runtime_gpu_path_probe(argv[2]);else if(!strcmp(argv[2],"probe-audio"))runtime_audio_probe();else if(!strcmp(argv[2],"probe-gfx-negative"))runtime_gfx_probe(1);else if(!strcmp(argv[2],"probe"))probe();else if(!strcmp(argv[2],"probe-fs"))runtime_fs_probe();else if(!strcmp(argv[2],"probe-swkbd"))runtime_swkbd_probe();else if(!strcmp(argv[2],"probe-save"))runtime_save_probe();else if(!strcmp(argv[2],"boot")){if(getenv("TOTK_VERIFY_STARTUP")||getenv("TOTK_HEADLESS"))boot();else runtime_front_run(boot);}else runtime_fail("unknown mode");return 0;
 }
