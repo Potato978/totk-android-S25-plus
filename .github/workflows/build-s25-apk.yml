@@ -159,6 +159,16 @@ jobs:
                       prefix = "private enum Screen { " if "private enum Screen" in ours else ""
                       return f"{indent}{prefix}" + ", ".join(enum_items) + " }\n"
 
+              # Special case 1c: SetupActivity.java data() ScrollView wrapper added independently by both v1.3.0 and PR #46
+              if (
+                  filename.endswith("SetupActivity.java")
+                  and "Widgets.Panel listPanel" in ours
+                  and "ScrollView dataScroll" in ours
+                  and "ScrollView dataScroll" in theirs
+                  and "dataRow(" not in theirs
+              ):
+                  return ours
+
               # Special case 2: Settings.java latencyLocked() edited by both upstream (oneTickThirty) and PR #46 (LSFG)
               if filename.endswith("Settings.java") and "boolean latencyLocked()" in ours and "boolean latencyLocked()" in theirs:
                   tm = re.search(r"boolean latencyLocked\(\)\s*\{\s*return\s+([^;]+);\s*\}", theirs)
@@ -203,7 +213,22 @@ jobs:
                   and b_lines[len(b_lines) - 1 - s_len] == t_lines[len(t_lines) - 1 - s_len]
               ):
                   s_len += 1
-              theirs_delta = "".join(t_lines[p_len : len(t_lines) - s_len if s_len else len(t_lines)])
+              delta_lines = t_lines[p_len : len(t_lines) - s_len if s_len else len(t_lines)]
+              if filename.endswith(".java") and delta_lines:
+                  decl_re = re.compile(r"\b(?:final\s+)?[A-Z][A-Za-z0-9_$.<>]*\s+([a-z][A-Za-z0-9_]*)\s*=")
+                  ours_vars = set(decl_re.findall(ours))
+                  ours_stmts = {s.strip() for s in re.split(r"[;\n]", ours) if s.strip()}
+                  filtered = []
+                  for line in delta_lines:
+                      line_vars = decl_re.findall(line)
+                      if line_vars and all(v in ours_vars for v in line_vars):
+                          continue
+                      s = line.strip().rstrip(";")
+                      if s and s in ours_stmts and ("addView(" in s or ".set" in s):
+                          continue
+                      filtered.append(line)
+                  delta_lines = filtered
+              theirs_delta = "".join(delta_lines)
               return ours + theirs_delta
 
           for f in unmerged:
