@@ -1150,6 +1150,10 @@ public final class SetupActivity extends Activity implements SetupService.Listen
             case MOD_PATCHES: modScreen(ModScreens.Page.PATCHES); break;
             case MOD_CONFLICTS: modScreen(ModScreens.Page.CONFLICTS); break;
         }
+        String buildVer = buildCommit();
+        String verLabel = "S25+ r6" + (buildVer != null && !buildVer.isEmpty() ? " · " + (buildVer.length() > 7 ? buildVer.substring(0, 7) : buildVer) : "");
+        TextView verBadge = Theme.text(this, verLabel, false, 15, Theme.TEXT3);
+        board.put(verBadge, 58, screen == Screen.HOME ? 1048 : 1026, Widgets.Board.WRAP, Widgets.Board.WRAP, Widgets.Board.START, Widgets.Board.END);
         gameBanner();
         getWindow().getDecorView().setKeepScreenOn(screen == Screen.INSTALL);
         setContentView(root);

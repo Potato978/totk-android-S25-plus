@@ -586,6 +586,31 @@ static void mod_subsdk_reserve_arena(Module *core_mods, unsigned ncore) {
 
     size_t cur = 0;
     subsdk_rtld_base = (uintptr_t)(subsdk_arena + cur);
+    {
+        /* Populate synthetic rtld image (16 KiB RX text + 16 KiB R rodata + 16 KiB RW data)
+         * with a valid NSO0 MOD0 header and ModuleName("rtld") so exlaunch FindModules() can
+         * inspect rtld+4 (MOD0 offset) and rodata+0 (ModuleName) without faulting on PROT_NONE. */
+        uint8_t *rtld = (uint8_t *)(uintptr_t)subsdk_rtld_base;
+        need(runtime_mprotect(rtld, MOD_SUBSDK_RTLD_SIZE, PROT_READ | PROT_WRITE, NVN_DIRTY_MP_MODULE) == 0,
+             "subsdk synthetic rtld RW");
+        memset(rtld, 0, MOD_SUBSDK_RTLD_SIZE);
+        subsdk_wr32(rtld + 0x00u, 0x14000002u);           /* b +8 */
+        subsdk_wr32(rtld + 0x04u, 0x00000100u);           /* mod0_offset = 0x100 */
+        subsdk_wr32(rtld + 0x08u, 0xd65f03c0u);           /* ret */
+        subsdk_wr32(rtld + 0x100u, 0x30444f4du);          /* "MOD0" */
+        subsdk_wr32(rtld + 0x104u, 0x00004040u - 0x100u); /* dynamic_offset -> rodata+0x40 (DT_NULL) */
+        subsdk_wr32(rtld + 0x108u, 0x00008000u - 0x100u); /* bss_start_offset */
+        subsdk_wr32(rtld + 0x10cu, 0x0000c000u - 0x100u); /* bss_end_offset */
+        subsdk_wr32(rtld + 0x110u, 0u);                   /* eh_frame_hdr_start */
+        subsdk_wr32(rtld + 0x114u, 0u);                   /* eh_frame_hdr_end */
+        subsdk_wr32(rtld + 0x118u, 0x00008000u - 0x100u); /* runtime_module_offset */
+        subsdk_wr32(rtld + 0x4000u, 0u);                  /* ModuleName.pad */
+        subsdk_wr32(rtld + 0x4004u, 4u);                  /* ModuleName.len */
+        memcpy(rtld + 0x4008u, "rtld", 5u);               /* ModuleName.name */
+        __builtin___clear_cache((char *)rtld, (char *)(rtld + 0x4000u));
+        need(runtime_mprotect(rtld, 0x4000u, PROT_READ | PROT_EXEC, NVN_DIRTY_MP_MODULE) == 0, "subsdk rtld RX");
+        need(runtime_mprotect(rtld + 0x4000u, 0x4000u, PROT_READ, NVN_DIRTY_MP_MODULE) == 0, "subsdk rtld R");
+    }
     cur += MOD_SUBSDK_RTLD_SIZE + guard;
 
     /* Core modules order: 0=main, 1=subsdk0, then plugins, then 2=sdk. */
@@ -1066,8 +1091,8 @@ int runtime_subsdk_query_memory(uint64_t addr, uint64_t *base, uint64_t *size,
             const Module *m = &modules[i];
             uint64_t b = (uintptr_t)m->base;
             if (addr >= b && addr < b + m->key_off) {
-                uint64_t rx_end = page_up(m->text_end);
-                return subsdk_query_module_seg(addr, b, rx_end, rx_end, m->data_off, m->key_off,
+                uint64_t ro_off = m->ro_off ? m->ro_off : page_up(m->text_end);
+                return subsdk_query_module_seg(addr, b, ro_off, ro_off, m->data_off, m->key_off,
                                                base, size, state, perm, attr);
             }
         }
