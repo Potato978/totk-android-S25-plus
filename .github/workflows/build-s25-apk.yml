@@ -56,6 +56,7 @@ jobs:
               "games/totk/android/java/com/aure/totk/setup/Settings.java",
               "games/totk/android/java/com/aure/totk/setup/Strings.java",
               "games/totk/android/java/com/aure/totk/setup/SetupActivity.java",
+              "games/totk/runtime/frontend_android.c",
           }
           unknown = [f for f in unmerged if f not in allowed]
           if unknown:
@@ -143,6 +144,20 @@ jobs:
                           pairs.append(f"{name} = {v}")
                   if pairs:
                       return f"{indent}{prefix}" + ", ".join(pairs) + ";\n"
+
+              # Special case 1b: enum Screen { ... } edited by both upstream (v1.3.0 Mods) and PR #46
+              if filename.endswith("SetupActivity.java") and ("enum Screen" in (base + ours + theirs) or ("LICENSE_TEXT" in base and "CHOICE" in base and "}" in base and ";" not in base)):
+                  enum_items, seen_e = [], set()
+                  for side in (ours, theirs):
+                      for tok in re.findall(r"\b[A-Z][A-Z0-9_]+\b", side):
+                          if tok not in seen_e:
+                              seen_e.add(tok)
+                              enum_items.append(tok)
+                  if enum_items:
+                      indent_m = re.match(r"([ \t]*)", ours)
+                      indent = indent_m.group(1) if indent_m else "        "
+                      prefix = "private enum Screen { " if "private enum Screen" in ours else ""
+                      return f"{indent}{prefix}" + ", ".join(enum_items) + " }\n"
 
               # Special case 2: Settings.java latencyLocked() edited by both upstream (oneTickThirty) and PR #46 (LSFG)
               if filename.endswith("Settings.java") and "boolean latencyLocked()" in ours and "boolean latencyLocked()" in theirs:
