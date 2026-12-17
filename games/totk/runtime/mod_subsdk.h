@@ -630,18 +630,32 @@ static void mod_subsdk_reserve_arena(Module *core_mods, unsigned ncore) {
     }
     need(cur == total, "subsdk arena layout accounting");
 
-    /* Reserve a large PROT_NONE|MAP_NORESERVE alias pool for svcMapProcessMemory (0 bytes physical RAM). */
+    /* Reserve a large PROT_NONE|MAP_NORESERVE alias pool INSIDE the guest Aslr region
+     * [0x2000000000, 0x8000000000) (above Alias 0x2180000000..0x3180000000, below Android
+     * libraries at ~0x7300000000) so exlaunch RwPages::RwPages() finds Free pages via svcQueryMemory. */
+    static const uint64_t pool_hints[] = { 0x3200000000ULL, 0x4000000000ULL, 0x5000000000ULL, 0x6000000000ULL };
     static const uint64_t pool_tries[] = {
-        64ULL << 30, 32ULL << 30, 16ULL << 30, 4ULL << 30, 1ULL << 30, 64ULL << 20
+        256ULL << 30, 192ULL << 30, 128ULL << 30, 64ULL << 30, 32ULL << 30, 16ULL << 30, 4ULL << 30, 1ULL << 30, 256ULL << 20
     };
-    for (size_t t = 0; t < sizeof(pool_tries) / sizeof(pool_tries[0]); t++) {
-        void *p = mmap((void *)0x1000000000ULL, (size_t)pool_tries[t], PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
-        if (p == MAP_FAILED) p = mmap(NULL, (size_t)pool_tries[t], PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
-        if (p != MAP_FAILED) {
-            subsdk_pool_base = p;
-            subsdk_pool_size = pool_tries[t];
-            break;
+    for (size_t t = 0; t < sizeof(pool_tries) / sizeof(pool_tries[0]) && !subsdk_pool_base; t++) {
+        for (size_t h = 0; h < sizeof(pool_hints) / sizeof(pool_hints[0]); h++) {
+            uint64_t hint = pool_hints[h], sz = pool_tries[t];
+            if (hint + sz > 0x7200000000ULL) continue;
+            void *p = mmap((void *)(uintptr_t)hint, (size_t)sz, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+            if (p != MAP_FAILED) {
+                uint64_t a = (uintptr_t)p;
+                if (a >= 0x2000000000ULL && a + sz <= 0x8000000000ULL) {
+                    subsdk_pool_base = p;
+                    subsdk_pool_size = sz;
+                    break;
+                }
+                munmap(p, (size_t)sz);
+            }
         }
+    }
+    if (!subsdk_pool_base) {
+        void *p = mmap(NULL, 64ULL << 20, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+        if (p != MAP_FAILED) { subsdk_pool_base = p; subsdk_pool_size = 64ULL << 20; }
     }
     need(subsdk_pool_base != NULL, "subsdk alias pool reservation");
     fprintf(stderr, "[mods] subsdk arena=%p size=%#zx rtld=%#llx alias_pool=%p (%llu MiB) plugins=%u\n",
