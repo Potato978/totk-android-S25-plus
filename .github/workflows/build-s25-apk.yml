@@ -174,6 +174,14 @@ jobs:
               ):
                   return ours
 
+              # Special case 1d: frontend_android.c moved settings_keys[] into android_launch_env.h in v1.3.0
+              if (
+                  filename.endswith("frontend_android.c")
+                  and '#include "android_launch_env.h"' in ours
+                  and "settings_keys[]" in base
+              ):
+                  return ours
+
               # Special case 2: Settings.java latencyLocked() edited by both upstream (oneTickThirty) and PR #46 (LSFG)
               if filename.endswith("Settings.java") and "boolean latencyLocked()" in ours and "boolean latencyLocked()" in theirs:
                   tm = re.search(r"boolean latencyLocked\(\)\s*\{\s*return\s+([^;]+);\s*\}", theirs)
