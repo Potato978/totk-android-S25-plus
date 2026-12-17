@@ -48,13 +48,15 @@ public class Context {
     'android/content/Intent.java': '''package android.content;
 public class Intent {
     public static final String ACTION_VIEW = "view";
+    private final java.util.Map<String, Boolean> booleans = new java.util.HashMap<>();
     public Intent() {}
     public Intent(Context context, Class<?> target) {}
     public Intent setAction(String value) { return this; }
-    public Intent putExtra(String name, boolean value) { return this; }
+    public Intent putExtra(String name, boolean value) { booleans.put(name, value); return this; }
     public Intent setClassName(Context context, String name) { return this; }
     public Intent putExtra(String name, String value) { return this; }
-    public boolean getBooleanExtra(String name, boolean fallback) { return fallback; }
+    public boolean getBooleanExtra(String name, boolean fallback) { return booleans.getOrDefault(name, fallback); }
+    public void removeExtra(String name) { booleans.remove(name); }
 }''',
     'android/content/res/Configuration.java': 'package android.content.res; public final class Configuration {}',
     'com/aure/totk/GameLaunch.java': '''package com.aure.totk;
@@ -138,9 +140,11 @@ import android.view.Window;
 public class NativeActivity extends Activity {
     public static Runnable initialize, destroy;
     public static boolean initialized;
+    private android.content.Intent intent = new android.content.Intent();
+    public android.content.Intent getIntent() { return intent; }
     protected void onCreate(Bundle state) { initialize.run(); initialized = true; }
     protected void onNewIntent(android.content.Intent intent) {}
-    public void setIntent(android.content.Intent intent) {}
+    public void setIntent(android.content.Intent intent) { this.intent = intent; }
     public void onConfigurationChanged(android.content.res.Configuration config) {}
     protected void onResume() {}
     protected void onPause() {}

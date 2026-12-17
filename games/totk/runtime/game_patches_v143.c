@@ -6,6 +6,8 @@
 #include "game_version.h"
 #include "android_thermal.h"
 #include "world_survey.h"
+#include "mod_builtin.h"
+#include "mod_runtime.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,9 +30,12 @@
 typedef struct { uint64_t off; uint32_t replacement; } Patch;
 #define SITES(t) &(t)[0].off,sizeof (t)/sizeof *(t),sizeof *(t)
 
-/* Optional startup groups return -1/refused, 0/inactive or 1/applied. Guard
- * failures must not enter runtime_fail()/exit() after host libraries start. */
+/* Optional startup groups return -1/refused, 0/inactive or 1/applied on a
+ * vanilla launch. A modded launch must not continue after a built-in refusal. */
 static int patch_refuse(const char *name,const char *why){
+    if(runtime_mods_user_active()){
+        ModError error={.code="builtin_guard",.owner=name,.message=why};runtime_mods_fail(&error);
+    }
     fprintf(stderr,"[totk] 1.4.3 %s skipped: %s\n",name,why);return -1;
 }
 static int patch_module_valid(const Module *m){
@@ -65,15 +70,7 @@ static int patch_refs_fit(const Module *m,const uint64_t *sites,size_t count,siz
     }
     return 1;
 }
-static const Patch fps60[] = {
-    {0x2db204, 0x7100055f},
-    {0x2db208, 0x1a9fa52a},
-    {0x2db22c, 0xd503201f},
-    {0x2db360, 0x710005bf},
-    {0x2db36c, 0x1a9fc5ac},
-    {0x2db340, 0x52800028},
-    {0x2db34c, 0x1a9fa555},
-};
+static const Patch fps60[] = { MOD_BUILTIN_FPS60(MOD_PATCH_ROW) };
 
 /* Optional policy experiment: keep the measured-work calculation, candidate
    clamps, callbacks/veto and window setter; change only the native counter
@@ -89,11 +86,7 @@ static int patch_fps60_hysteresis(Module *m) {
 #if TARGET_OS_IPHONE
     return patch_refuse("FPS60 hysteresis","requires a runtime-patched main");
 #else
-    static const Patch sites[] = {
-        {0x2db2b8, 0x528000cc}, /* ldr w12,[x20,#0x10] -> mov w12,#6 */
-        {0x2db354, 0x5280004c}, /* ldr w12,[x20,#0x14] -> mov w12,#2 */
-        {0x2db3f0, 0x52800049}, /* ldr w9,[x20,#0x14] -> mov w9,#2 */
-    };
+    static const Patch sites[] = { MOD_BUILTIN_HYSTERESIS(MOD_PATCH_ROW) };
     uint32_t original[3];
     for (unsigned i = 0; i < 3; i++)
         if (sites[i].off + 4 > m->text_end)
@@ -181,15 +174,7 @@ static int bench_time_parse(const char *e,unsigned *seconds){
     *seconds=hour*3600+minute*60;
     return 1;
 }
-static const uint64_t bench_time_sites[]={
-    0x68c0bc,0x68c0c0,0x68c0c4,0x68c0c8,0x68c0cc,0x68c0d0,0x68c0d4,
-    0x68c0d8,0x68c0dc,0x68c0e0,0x68c0e4,0x68c0e8,0x68c0ec,0x68c0f0,
-    0x68c0f4,0x68c0f8,0x68c0fc,0x68c100,0x68c104,0x68c108,0x68c10c,
-    0x68c110,0x68c114,0x68c118,0x68c11c,0x68c120,0x68c124,0x68c128,
-    0x68c540,0x68c544,0x68c760,0x68c764,0x68c768,0x68c76c,0x68c770,
-    0x68c774,0x68c778,0x68c290,0x68c294,0x68c298,0x68c29c,0x68c2a0,
-    0x68c2a4,0x68c2a8,0x68c2ac,
-};
+static const uint64_t bench_time_sites[]={ MOD_BUILTIN_BENCH(MOD_OFFSET_ROW) };
 static void patch_bench_time(Module *m){
     unsigned seconds=0;
     int on=bench_time_parse(getenv("TOTK_BENCH_TIME"),&seconds);
@@ -274,6 +259,11 @@ static uint64_t cutscene_counter(void){
     return (uint64_t)t.tv_sec*1000000000ull+(uint64_t)t.tv_nsec;
 #endif
 }
+int runtime_cutscene_present_floor_active(void){
+    if(!cutscene_stamp)return 0;
+    uint64_t stamp=atomic_load_explicit(cutscene_stamp,memory_order_acquire);
+    return stamp&&cutscene_counter()-stamp<cutscene_window;
+}
 unsigned runtime_cutscene_present_ticks(unsigned ticks,uint64_t refresh_ns){
     if(!cutscene_stamp)return ticks;
     uint64_t stamp=atomic_load_explicit(cutscene_stamp,memory_order_acquire);
@@ -323,20 +313,9 @@ static int patch_fps60_hardening(Module *m){
     int fades_enabled=!(clamp&&!strcmp(clamp,"0"));
     int floor_enabled=!(fg&&*fg&&strcmp(fg,"0"))&&
                       !(enabled&&!strcmp(enabled,"0"));
-    const Patch sites[]={
-        {0x0a7ac4,0},{0x95dd24,0},
-        {0x6155e4,0},{0x615660,0},
-        {0x45c700,0},{0x2b23c7c,0},
-        {0x42c3bc,0},{0xa5a188,0},
-        {0x2db238,0},{0xa5a670,0},
-    };
+    const Patch sites[]={ MOD_BUILTIN_HARDENING(MOD_PATCH_ROW) };
     static const char sites_sha256[]="41d0c2905dd9466e7ea7dcc0885beedc9ea0c48d5cce30ea543a0b1fdfb2ab43";
-    const Patch predicate_guards[]={
-        {0xa5a18c,0}, /* null instructions skip the entire action */
-        {0xa5a660,0},{0xa5a664,0},
-        {0xa5a668,0},{0xa5a66c,0},
-        {0xa5a674,0}, /* completion flag and continuation */
-    };
+    const Patch predicate_guards[]={ MOD_BUILTIN_PREDICATES(MOD_PATCH_ROW) };
     static const char predicates_sha256[]="edba8d506fed22b2f18d5ec5cf90dbbc673c041efaa7e1ccb0f3e0ee488d6300";
     enum { NSITE=sizeof sites/sizeof *sites, NPRED=sizeof predicate_guards/sizeof *predicate_guards };
     /* The veneer word that replays each site's original instruction (fades, markers, camera, interval, exit). */
@@ -561,12 +540,7 @@ static int patch_thermal_step(Module *m) {
 static void patch_secondary_animation(Module *m,uint64_t data,uint64_t stub){
     const char *enabled=getenv("TOTK_CLOTH_REALTIME");
     if(enabled&&!strcmp(enabled,"0"))return;   /* diagnostic comparison */
-    const Patch sites[]={
-        {0x246eac,0}, /* fmul s0,s10,s0: inline clock */
-        {0x345904,0}, /* fmul s1,s0,s1: inline clock */
-        {0x24944c,0}, /* bl 0x2a0e40: actor with transform override */
-        {0x28bc98,0}, /* bl 0x2a0e40: includes both transform branches */
-    };
+    const Patch sites[]={ MOD_BUILTIN_CLOTH(MOD_PATCH_ROW) };
     enum { WORDS=19 };
     if(stub+WORDS*4>((m->text_end+0x3fff)&~0x3fffULL)||data+8>m->size)
         runtime_fail("1.4.3 secondary animation patch layout");
@@ -623,9 +597,7 @@ static void patch_realtime(Module *m){
     size_t veneer_bytes=capture?20:16;
     if(data+0x4000!=m->size||stub+veneer_bytes>((m->text_end+0x3fff)&~0x3fffULL)||
        (capture&&stub+veneer_bytes>((m->text_end+0xfff)&~0xfffULL)))runtime_fail("1.4.3 frame-step patch layout");
-    const Patch guards[]={
-        {0x3e5658,0},{0x2daa54,0},{0x2daa58,0},
-        {0x2daa6c,0},{0x2daa70,0},{0x2daa74,0},{0x2daa78,0}};
+    const Patch guards[]={ MOD_BUILTIN_REALTIME(MOD_PATCH_ROW) };
     uint32_t orig[sizeof guards/sizeof *guards]={0};
 #if TARGET_OS_IPHONE
     memcpy(orig,m->base+stub+8,4);   /* patched at export: the fmul the embedded veneer replays */
@@ -682,7 +654,7 @@ static void patch_slowmo_bounce(Module *m){
     memcpy(orig,m->base+stub,4);memcpy(orig+1,m->base+0x562a68,8);
     if(!code_guard_words(orig,3,guards_sha256))runtime_fail("1.4.3 embedded bounce patch mismatch");
 #else
-    const Patch guards[]={{0x562a64,0},{0x562a68,0},{0x562a6c,0}};
+    const Patch guards[]={ MOD_BUILTIN_BOUNCE(MOD_PATCH_ROW) };
     if(!code_guard(m,SITES(guards),orig,guards_sha256))runtime_fail("1.4.3 bounce check: original instruction mismatch");
 #endif
     uint32_t veneer[]={orig[0],      /* the original ldr s0, [x9, #0x28]: X+0x28 */
@@ -726,24 +698,7 @@ static void patch_shadow_res(Module *m){
     if(!strcmp(e,"288"))n=288;
     else if(!strcmp(e,"256"))n=256;
     else runtime_fail("TOTK_SHADOW_RES must be 0, 288 or 256");
-    const Patch sites[]={
-        {0x6835a4,0x5280000b|(n<<5)}, /* mov w11,#N */
-        {0x6835a8,0x14000017},        /* skip width modulation */
-        {0x683604,0},                /* original round-up to 8 */
-        {0x683608,0},
-        {0x68360c,0},
-        {0x683610,0},                /* original packed size / 8 */
-        {0x683614,0},                /* original matching size */
-        {0x683618,0},
-        {0x68361c,0},                /* pack height from size / 8 */
-        {0x683620,0},                /* packed width+height */
-        {0x683624,0},                /* dependent width */
-        {0x683628,0},                /* height from packed state */
-        {0x68362c,0},
-        {0x683630,0},
-        {0x683634,0},
-        {0x683638,0},                /* dependent aligned height */
-    };
+    const Patch sites[]={ MOD_BUILTIN_SHADOW_RES(MOD_PATCH_ROW) };
     uint32_t orig[sizeof sites/sizeof *sites];
     verify_render_sites(m,sites,sizeof sites/sizeof *sites,orig,"1d9a11cd182e68bf029ca220faf8ca1e446b8bbb3324b88f6a3da6c8a64df603");
     for(unsigned i=0;i<2;i++)memcpy(m->base+sites[i].off,&sites[i].replacement,4);
@@ -754,7 +709,9 @@ static void patch_fxaa(Module *m){
     const char *e=getenv("TOTK_FXAA");
     if(!e||!*e||!strcmp(e,"1"))return;
     if(strcmp(e,"0"))runtime_fail("TOTK_FXAA must be 0 or 1");
-    const Patch site={0x586944,0x3906301f};
+#define MOD_SINGLE_PATCH(off,word) {off,word}
+    const Patch site=MOD_BUILTIN_FXAA(MOD_SINGLE_PATCH);
+#undef MOD_SINGLE_PATCH
     uint32_t orig;
     verify_render_sites(m,&site,1,&orig,"67a0d425317efa36a5b590557e57a87ac540de0eeef04c1076b974aae86a42cb");
     memcpy(m->base+site.off,&site.replacement,4);
@@ -772,11 +729,7 @@ static void patch_far_clamp(Module *m){
      * No GPR, LR or NZCV is touched. Keep the controller's render-camera far
      * value consistent with the projection it publishes at +0x628c38. */
     uint64_t stub=((m->text_end+15)&~15ULL)+288;
-    const Patch sites[]={
-        {0x628c20,0}, {0x628c28,0},
-        {0x628c30,0}, {0x628c34,0},
-        {0x628c38,0}, {0x628c3c,0},
-    };
+    const Patch sites[]={ MOD_BUILTIN_FAR(MOD_PATCH_ROW) };
     enum { CODE_WORDS=8 };
     if(stub>m->size||CODE_WORDS*4>m->size-stub||
        stub+CODE_WORDS*4>((m->text_end+0xfff)&~0xfffULL))
@@ -814,16 +767,7 @@ static void patch_shadow_cascades(Module *m){
     if(strlen(e)!=1||e[0]<'1'||e[0]>'3')runtime_fail("TOTK_SHADOW_CASCADES must be 0 (unchanged), 1, 2 or 3");
     unsigned n=(unsigned)(e[0]-'0');
     uint64_t stub=((m->text_end+15)&~15ULL)+352;
-    const Patch sites[]={
-        {0x683418,0}, /* ldr w15,[x0,#0xfc]: configured count */
-        {0x6834f8,0}, /* mov w16,w15: ordinary active count */
-        {0x6834fc,0}, /* rejoin point of every forced-count path */
-        {0x683500,0}, /* mov w6,#0xbb0: replaced, replayed in the veneer */
-        {0x683504,0}, /* strb w16,[x17,#0xc]!: first publication */
-        {0x683518,0}, /* cmp w4,w1: flags redefined before the csel */
-        {0x68351c,0}, /* csel w4,w1,wzr,hi */
-        {0x68362c,0}, /* str w15,[x16,#0x4d8]: descriptor count */
-    };
+    const Patch sites[]={ MOD_BUILTIN_CASCADES(MOD_PATCH_ROW) };
     enum { CODE_WORDS=7 };
     if(stub>m->size||CODE_WORDS*4>m->size-stub||
        stub+CODE_WORDS*4>((m->text_end+0xfff)&~0xfffULL))
@@ -859,15 +803,7 @@ static void patch_point_shadows(Module *m){
     char *end;long n=strtol(e,&end,10);
     if(end==e||*end||n<0||n>64)runtime_fail("TOTK_POINT_SHADOWS must be unset or 0..64 (budget cap; 0 is a diagnostic)");
     uint64_t stub=((m->text_end+15)&~15ULL)+384;
-    const Patch sites[]={
-        {0xb866b0,0}, /* bl accessor 0xb87550 */
-        {0xb866b4,0}, /* ldr w1,[x0]: budget, replaced and replayed */
-        {0xb866b8,0}, /* mov x0,x23 */
-        {0xb866bc,0}, /* mov x2,x20 */
-        {0xb866c0,0}, /* mov x3,x19 */
-        {0xb866c4,0}, /* bl pool init 0xb89878 */
-        {0xb87574,0}, /* accessor: add x0,x19,#0x4c */
-    };
+    const Patch sites[]={ MOD_BUILTIN_POINT(MOD_PATCH_ROW) };
     enum { CODE_WORDS=5 };
     if(stub>m->size||CODE_WORDS*4>m->size-stub||
        stub+CODE_WORDS*4>((m->text_end+0xfff)&~0xfffULL))
@@ -891,7 +827,7 @@ static void patch_point_shadows(Module *m){
 }
 
 /* The predictor's GPU stress time unit (16666.666 us, a float in main's data). */
-static const Patch DRS_TIME_UNIT[]={{0x2d02094,0}};
+static const Patch DRS_TIME_UNIT[]={ MOD_BUILTIN_DRS_UNIT(MOD_PATCH_ROW) };
 static const char DRS_TIME_UNIT_SHA256[]="2ba64480db226174427cab3b3d43e54926077f4c9ef770207277488fe4386089";
 /* DRS consumes GPU queue-span stress in percent of one 60-Hz tick, NOT ms:
  * main+a1b90..a1bb8 converts timestamp ns to us, then *100/16666.666.
@@ -910,16 +846,7 @@ static int patch_drs60(Module *m){
     }
     if(!patch_module_valid(m))return patch_refuse("DRS60","module bounds");
     uint64_t stub=((m->text_end+15)&~15ULL)+320;
-    const Patch sites[]={
-        {0x584e84,0}, /* ldr s17,[x8,#0xc]: native budget */
-        {0x584e88,0}, /* fcmp s21,s17: predicted GPU stress */
-        {0x584e8c,0}, /* str s21,[x8,#0x10]: actual cost mirror */
-        {0x584e90,0}, /* below-budget full-quality path */
-        {0x584790,0}, /* ordinary update calls predictor */
-        {0x584b68,0}, /* reset update calls same predictor */
-        {0x0a1bb0,0}, /* GPU us * 100 */
-        {0x0a1bb4,0}, /* / 16666.666 us */
-    };
+    const Patch sites[]={ MOD_BUILTIN_DRS60(MOD_PATCH_ROW) };
     enum { CODE_WORDS=5 };
     if(!patch_region_fits(m,stub,CODE_WORDS*4,0,0)||
        !patch_refs_fit(m,SITES(sites),stub,CODE_WORDS*4,0))
@@ -984,15 +911,7 @@ static int patch_drs_framegen(Module *m){
     if(!patch_module_valid(m))return patch_refuse("DRS framegen","module bounds");
     uint64_t data=(m->file_size+0x3fff)&~0x3fffULL;
     uint64_t stub=((m->text_end+15)&~15ULL)+352,level_stub=stub+32;
-    const Patch sites[]={
-        {0x584e84,0},{0x584e88,0},
-        {0x584e8c,0},{0x584e90,0},
-        {0x584790,0},{0x584b68,0},
-        {0x0a1bb0,0},{0x0a1bb4,0},
-        {0x5848a8,0}, /* mov w9,w23: selected scale; x19 still manager */
-        {0x5848ac,0}, /* then restore manager/callee-saved registers */
-        {0x5848b0,0}, /* packed return flags | scale */
-    };
+    const Patch sites[]={ MOD_BUILTIN_FRAMEGEN(MOD_PATCH_ROW) };
     if(!patch_region_fits(m,stub,64,data,DRS_FRAMEGEN_SAMPLE_SLOT+8)||
        !patch_refs_fit(m,SITES(sites),stub,64,data))
         return patch_refuse("DRS framegen","layout/site/PC-relative range");
@@ -1135,7 +1054,7 @@ static int patch_menu_capture(Module *m){
         return 0;
     }
     const uint64_t site=0x105bbcc;
-    const Patch guards[]={{0x105bbcc,0},{0x105bbd0,0}};
+    const Patch guards[]={ MOD_BUILTIN_MENU(MOD_PATCH_ROW) };
     uint32_t orig[2];
     if(!patch_module_valid(m)||m->text_end<site+8){
         return patch_refuse("menu capture fix","text bounds");
@@ -1195,7 +1114,7 @@ void runtime_game_patches(Module *m) {
 #if TARGET_OS_OSX   /* Mac diagnostics (Mach thread debug state) */
     diag_main=m;   /* frmwatch / xpoke */
 #endif
-    { static const uint64_t sites[] = {0x628c74, 0xb43460, 0x1ff04f4, 0x253fbb0};   /* camera update and setup, viewport x2 */
+    { static const uint64_t sites[] = { MOD_BUILTIN_ASPECT(MOD_OFFSET_ROW) };
       aspect_install(m, "1.4.3", sites, 4, ((m->text_end + 15) & ~15ULL) + 48,   /* after the two veneers above */
                      (m->file_size + 0x3fff) & ~0x3fffULL); }
     const char *enabled = getenv("TOTK_FPS60");
@@ -1305,9 +1224,7 @@ static void patch_output_res(Module *m){
      * adaptive capture store, and before the aspect veneers at +48. */
     uint64_t data=(m->file_size+0x3fff)&~0x3fffULL,stub=((m->text_end+15)&~15ULL)+20;
     if(data+0x4000!=m->size||stub+28>((m->text_end+0x3fff)&~0x3fffULL))runtime_fail("1.4.3 output patch layout");
-    const Patch guards[]={
-        {0xbdb578,0},{0xbdb584,0},
-        {0x3dcb28,0},{0x3dcb2c,0},{0x3dcb30,0}};
+    const Patch guards[]={ MOD_BUILTIN_OUTPUT(MOD_PATCH_ROW) };
     uint32_t orig[sizeof guards/sizeof *guards]={0};
 #if TARGET_OS_IPHONE
     memcpy(orig+2,m->base+stub+16,4);   /* patched at export: the lsr the embedded veneer replays */
@@ -1383,12 +1300,7 @@ static void patch_render_res(Module *m){
 #endif
     uint64_t data=(m->file_size+0x3fff)&~0x3fffULL;
     if(data+24>m->size)runtime_fail("1.4.3 render-resolution patch layout");
-    const Patch sites[]={
-        {0x585e48,0},
-        {0x585e50,0x2d420460},
-        {0x585e54,0},          /* the original store from +0x585e50, one instruction later */
-        {0x585e60,0xbd0cca61},
-    };
+    const Patch sites[]={ MOD_BUILTIN_RENDER(MOD_PATCH_ROW) };
     static const char sites_sha256[]="1cf3b3a9738a2fefcfdb27badff1ac43b43722394f7e82dd9a2bd6af19eddaa2";
     uint32_t orig[sizeof sites/sizeof *sites];
     int original=code_guard(m,SITES(sites),orig,sites_sha256);

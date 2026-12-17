@@ -126,9 +126,9 @@ final class Settings {
         int n = option.values.length, i = option.index(get(key));
         set(key, option.values[((i + direction) % n + n) % n]);
     }
-    /** Duo-qualified native 30 policy only: Thor regressed cadence; all other chip classes retain their old bytes. */
+    /** Qualified native 30 policies: fixed own-clock on Duo, display-locked own-clock on Thor. */
     private boolean oneTickThirty() {
-        return "Snapdragon 7 Gen 4 class".equals(chipClass)
+        return ("Snapdragon 7 Gen 4 class".equals(chipClass) || "Snapdragon 8 Gen 2 class".equals(chipClass))
                 && "30".equals(get("frame_rate")) && !"on".equals(get("frame_gen"));
     }
     /** Frame generation and own-clock producers fix latency; they must not queue acquire slack. */
@@ -229,8 +229,9 @@ final class Settings {
         if (framegen) for (String line : FRAMEGEN_BLOCK) line(out, line);
         else {
             boolean sixty = "60".equals(get("frame_rate"));
-            if (thirty) for (String setting : ONE_TICK_THIRTY_BLOCK) line(out, setting);
-            else line(out, "TOTK_FPS60=" + (sixty || forty || unlimited ? "1" : "0"));
+            if (thirty) {
+                for (String setting : ONE_TICK_THIRTY_BLOCK) line(out, setting);
+            } else line(out, "TOTK_FPS60=" + (sixty || forty || unlimited ? "1" : "0"));
             if (forty) {
                 // Keep a 25 ms producer clock even when Android limits the display to 60 Hz.
                 for (String setting : new String[]{"TOTK_UNCAPPED=1", "TOTK_UNCAPPED_HZ=40", "TOTK_UNCAPPED_INTERVAL=1",

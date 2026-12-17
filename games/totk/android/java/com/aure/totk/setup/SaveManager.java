@@ -645,8 +645,9 @@ final class SaveManager {
     /** A small strict JSON reader (org.json is not on the host test classpath): objects, arrays, strings, numbers,
      * true/false/null. */
     static final class Json {
-        private final String s; private int i;
-        Json(String s) { this.s = s; }
+        private final String s; private final boolean strict; private int i;
+        Json(String s) { this(s, false); }
+        Json(String s, boolean strict) { this.s = s; this.strict = strict; }
         Object document() { Object v = value(); space(); if (i != s.length()) throw error("trailing data"); return v; }
         private RuntimeException error(String what) { return new IllegalArgumentException(what + " at " + i); }
         private void space() { while (i < s.length() && " \t\r\n".indexOf(s.charAt(i)) >= 0) i++; }
@@ -657,7 +658,7 @@ final class SaveManager {
             if (c == '{') {
                 i++; Map<String, Object> map = new LinkedHashMap<>(); space();
                 if (peek('}')) return map;
-                do { space(); String key = string(); space(); expect(':'); map.put(key, value()); space(); } while (peek(','));
+                do { space(); String key = string(); space(); expect(':'); if (strict && map.containsKey(key)) throw error("duplicate key"); map.put(key, value()); space(); } while (peek(','));
                 expect('}'); return map;
             }
             if (c == '[') {

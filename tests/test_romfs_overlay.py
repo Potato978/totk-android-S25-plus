@@ -100,3 +100,65 @@ class RomfsOverlayTests(unittest.TestCase):
         changed = dict(TOTK_ROMFS_TEST_INDEX='f' * 64)
         self.assertIn('MB hashed', self.run_overlay(**changed))
         self.assertIn('reused SHA-256 verification', self.run_overlay(**changed))
+
+    def managed_root(self, ident, files, suffix='base/romfs'):
+        root = self.root / 'mods' / ident / suffix
+        root.mkdir(parents=True, exist_ok=True)
+        rows = []
+        for path, data in files.items():
+            target = root / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+            original = sha256(b'base00').hexdigest() if path == 'original' else '-'
+            rows.append(f'{path}\t{len(data)}\t{sha256(data).hexdigest()}\t{original}\n')
+        manifest = ''.join(rows).encode()
+        (root / 'manifest.tsv').write_bytes(manifest)
+        return f'romfs\t{ident}\t{ident}/{suffix}\t{sha256(manifest).hexdigest()}\n'
+
+    def managed(self, records, expected=0, **extra):
+        plan = self.root / 'mods' / 'active.txt'
+        plan.write_text('TOTKMODS1\t0100F2C0115B6000\t1.4.3\t' + '0' * 64 + '\n' + ''.join(records))
+        env = {k: v for k, v in os.environ.items() if not k.startswith(('TOTK_MODS_', 'TOTK_ROMFS_'))}
+        env.update(TOTK_MODS_PLAN=str(plan), TOTK_ROMFS_PROOF_DIR=str(self.proof), **extra)
+        run = subprocess.run([self.probe, self.base, self.mod], env=env, text=True, capture_output=True, timeout=10)
+        self.assertEqual(run.returncode, expected, run.stderr)
+        return run
+
+    def test_ordered_first_wins_replacements_and_unique_additions(self):
+        a = self.managed_root('alpha', {'original': b'first', 'new': b'new-a'})
+        b = self.managed_root('beta', {'original': b'second', 'new': b'new-b'})
+        first = self.managed([a, b])
+        self.assertIn('original=first:0', first.stdout)
+        self.assertIn('new=new-a:1', first.stdout)
+        reverse = self.managed([b, a])
+        self.assertIn('original=second:0', reverse.stdout)
+        self.assertIn('new=new-b:1', reverse.stdout)
+        self.assertEqual(reverse.stderr.count('reused SHA-256 verification'), 2)
+        self.assertIn('winner=beta shadowed=alpha', reverse.stderr)
+
+    def test_option_precedes_base_without_cross_mod_priority_escape(self):
+        option = self.managed_root('alpha', {'original': b'choice'}, 'options/g/a/romfs')
+        base = self.managed_root('alpha', {'original': b'base'})
+        lower = self.managed_root('beta', {'original': b'lower'}, 'options/g/high/romfs')
+        self.assertIn('original=choice:0', self.managed([option, base, lower]).stdout)
+        self.assertIn('original=lower:0', self.managed([lower, option, base]).stdout)
+
+    def test_protected_builtin_and_prefix_layout_conflicts(self):
+        for path, settings in (
+            ('System/HeapSize/Product.Nin_NX_NVN.HeapDef.byml.zs', {'TOTK_OUTPUT_RES': '2560x1440'}),
+            ('Pack/Bootup.Nin_NX_NVN.pack.zs', {'TOTK_DRS_MIN': '0.5'})):
+            record = self.managed_root('alpha', {path: b'bad'})
+            self.assertIn(path + '=bad:', self.managed([record]).stdout)
+            self.assertIn('romfs_builtin', self.managed([record], expected=2, **settings).stderr)
+        a = self.managed_root('alpha', {'a': b'file', 'a-': b'between'})
+        b = self.managed_root('beta', {'a/b': b'child'})
+        self.assertIn('romfs_prefix', self.managed([a, b], expected=2).stderr)
+
+    def test_changed_manifest_and_component_symlinks_are_refused(self):
+        record = self.managed_root('alpha', {'original': b'first'})
+        manifest = self.root / 'mods/alpha/base/romfs/manifest.tsv'
+        manifest.write_text(manifest.read_text() + '# changed\n')
+        self.assertIn('manifest_digest', self.managed([record], expected=2).stderr)
+        record = self.managed_root('alpha', {'original': b'first'})
+        payload = self.root / 'mods/alpha/base/romfs/original'
+        self.assertIn('changed while the game ran', self.managed([record], expected=2, TOTK_MOD_TEST_SWAP=str(payload)).stderr)

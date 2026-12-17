@@ -53,10 +53,10 @@ both processes without a SharedPreferences cache. They contain no URL; changing 
 | Menu option | Value | `settings.env` lines |
 |---|---|---|
 | Game data location | SD card or chosen folder | `TOTK_DATA_DIR=<path>` (first line; absent for internal storage) |
-| Frame rate | 30 fps / 40 fps / 60 fps / Unlimited | 30 on the Duo's Snapdragon 7 Gen 4 class only (frame generation off): `TOTK_FPS60=1`, `TOTK_REALTIME=1`, `TOTK_UNCAPPED=1`, `TOTK_UNCAPPED_HZ=30`, `TOTK_UNCAPPED_INTERVAL=1`, `TOTK_ACQUIRE_CLOCK=0`, `TOTK_PACE=0`, `TOTK_FPS_AUTO=0`, `TOTK_PRESENT_SLOTS=1`, `TOTK_ACQUIRE_SLACK=0`. All other chips, including Thor, Elite and unknown SoCs, retain main's `TOTK_FPS60=0` and selectable latency at 30. 60 remains `TOTK_FPS60=1` plus `TOTK_GPU_TIME=hardware` (Elite hysteresis/lag unchanged). 40: `TOTK_FPS60=1`, `TOTK_UNCAPPED=1`, `TOTK_UNCAPPED_HZ=40`, `TOTK_UNCAPPED_INTERVAL=1`, `TOTK_REALTIME=1`, `TOTK_FRAME_LAG=0`, `TOTK_FPS_AUTO=0`, `TOTK_PACE=0`, `TOTK_PRESENT_SLOTS=auto`, `TOTK_ACQUIRE_SLACK=0`, `TOTK_ACQUIRE_CLOCK=0`, `TOTK_FRAME_RATE_HINT=1`, `TOTK_FRAME_RATE_HINT_HZ=120`. Unlimited uses the existing 120 Hz producer ceiling with slots off and the maximum-refresh hint ([pacing and qualification](../games/totk/android/APP.md#frame-rate)). |
+| Frame rate | 30 fps / 40 fps / 60 fps / Unlimited | 30 on Duo's Snapdragon 7 Gen 4 and Thor's Snapdragon 8 Gen 2 classes (frame generation off): `TOTK_FPS60=1`, `TOTK_REALTIME=1`, `TOTK_UNCAPPED=1`, `TOTK_UNCAPPED_HZ=30`, `TOTK_UNCAPPED_INTERVAL=1`, `TOTK_ACQUIRE_CLOCK=0`, `TOTK_PACE=0`, `TOTK_FPS_AUTO=0`, `TOTK_PRESENT_SLOTS=1`, `TOTK_ACQUIRE_SLACK=0`. Both use the runtime's default-on display lock and adaptive margin; neither writes a lock selector. Elite and unknown SoCs retain `TOTK_FPS60=0` and selectable latency at 30. 60 remains `TOTK_FPS60=1` plus `TOTK_GPU_TIME=hardware` (Elite hysteresis/lag unchanged). 40: `TOTK_FPS60=1`, `TOTK_UNCAPPED=1`, `TOTK_UNCAPPED_HZ=40`, `TOTK_UNCAPPED_INTERVAL=1`, `TOTK_REALTIME=1`, `TOTK_FRAME_LAG=0`, `TOTK_FPS_AUTO=0`, `TOTK_PACE=0`, `TOTK_PRESENT_SLOTS=auto`, `TOTK_ACQUIRE_SLACK=0`, `TOTK_ACQUIRE_CLOCK=0`, `TOTK_FRAME_RATE_HINT=1`, `TOTK_FRAME_RATE_HINT_HZ=120`. Unlimited uses the existing 120 Hz producer ceiling with slots off and the maximum-refresh hint ([pacing and qualification](../games/totk/android/APP.md#frame-rate)). |
 | Frame generation | Interpolation | the locked timing block instead of the frame-rate and latency lines: `TOTK_FPS60=0`, `TOTK_FRAMEGEN=locked`, `TOTK_REALTIME=1`, `TOTK_FRAME_LAG=0`, `TOTK_FPS_AUTO=0`, `DM_PRESENT_HZ=60`, `DM_PRESENT_INTERVAL=game`, `TOTK_PRESENT_SLOTS=1`, `TOTK_VK_PRESENT=ahb`, `TOTK_ACQUIRE_SLACK=0`, `TOTK_ACQUIRE_CLOCK=0`, `TOTK_PACE=0`, `TOTK_ASYNC_REPLAY=0` |
 | Render resolution | 1280 × 720, 1152 × 648, 960 × 540 | `TOTK_RENDER_RES=1280x720` (etc.; absent for *Game default*) |
-| Latency | Responsive / Balanced / Smoothest | `TOTK_ACQUIRE_SLACK=0` / `1` / `2` when selectable; fixed to `0` for Snapdragon 7 Gen 4-class 30, 40, Unlimited, and the separate frame-generation block. Stored latency is retained for selectable modes. |
+| Latency | Responsive / Balanced / Smoothest | `TOTK_ACQUIRE_SLACK=0` / `1` / `2` when selectable; fixed to `0` for Snapdragon 7 Gen 4/8 Gen 2-class 30 (“Fixed for 30 fps”), 40, Unlimited, and the separate frame-generation block. Stored latency is retained for selectable modes. |
 | Upscaler | Off / FSR 1 / Snapdragon GSR | `TOTK_POST_SCALE=off` / `fsr` / `sgsr` |
 | Sharpness (FSR 1) | 0–100 | `TOTK_POST_SHARPNESS=<value / 100>` (20 → `0.2`) |
 | Sharpness (Snapdragon GSR) | 0–100 | `TOTK_POST_SGSR_SHARPNESS=<value × 4 / 100>` (50 → `2.0`) |
@@ -73,10 +73,17 @@ both processes without a SharedPreferences cache. They contain no URL; changing 
 | Motion controls | On / Off | `TOTK_GYRO=1` / `0` |
 | Game language | Device language / a language | `TOTK_LOCALE=<device's first language tag>` / `TOTK_LANG=<code>` (`en-US`, `ja`, `de`, `fr`, `es`, `it`, `nl`, `ru`, `ko`, `zh-Hans`, `zh-Hant`, `pt-BR`) |
 
-The native30 own-clock policy is Duo-class only because the Thor check failed the no-regression cadence rule:
-~16.7 ms holds rose to 6.0% (2% limit) and ~33 ms holds fell from 98.9% to 87.7%, despite unchanged fps/p95/>50 ms
-and improved p99. Thor, Elite and unknown chips therefore retain the prior 30 fps policy. See
-`.scratch/perf/one-tick30/thor/report.md` and the [Duo evidence and mechanism](../games/totk/android/APP.md#frame-rate).
+Display locking now defaults on for eligible own-clock slot paths, with an automatic (`adaptive`) margin.
+Thor30 short framework-fence holds fell from about6% without the lock to about0.2% with it.
+The Duo Stock fixed/adaptive quartet passed no-regression, with late reservations20→5 and3→1 in the
+two restart pairs; Thor adaptive was also non-regressing. Thor40 at verified120Hz was neutral, not a
+promise of sustained40fps. These are finite Hateno observations, not scanout/input-latency guarantees.
+Trusted calibration, whole-refresh3% admission, active slots and auto40's observed120Hz guard still apply.
+60/Unlimited/frame generation and Elite/unknown30 retain their existing timing policy.
+The menu no longer writes Thor's redundant `TOTK_UNCAPPED_DISPLAY_LOCK=1`; existing stored files still load it.
+Developer `TOTK_UNCAPPED_DISPLAY_LOCK=0` disables locking; `TOTK_UNCAPPED_DISPLAY_LOCK_MARGIN=fixed`
+keeps locking with the original fixed lead. Both are launch-only overrides in `totk.env`, read after menu settings.
+See [mechanism, evidence and limits](../games/totk/android/APP.md#frame-rate).
 
 
 The exact `settings.env` of each benchmarked device profile is recorded in
@@ -106,6 +113,7 @@ Everything not in the menu is a developer switch. A selection:
 | `TOTK_INPUT_LOG=1` | Logs each **−** / **R** overlay-chord decision as `[chord] …`. |
 | `TOTK_VK_SHOT=300` | Saves every 300th frame as a screenshot. |
 | `TOTK_VK_XLATE_STATS=1` | Shader-translation statistics in `totk.log` ([translation-research.md](translation-research.md)). |
+| `TOTK_PRESENT_SLACK_STATS=1` | Startup-only, default-off ordinary-AHB diagnostics using display0 API timelines: logs deadline-slack histograms every 300 applies, unknown-deadline reasons and beyond-horizon distances, plus adjacent-ID fence-refresh counts. Does not change pacing, targets or transaction tagging. Measured within noise on the Duo; about 0.007 ms over the Thor cost gate, accepted for test ride-along only. For diagnosis only; leave off for normal play or performance acceptance unless identical in both arms. See [APP.md](../games/totk/android/APP.md#experimental-api-timeline-and-timestamp-corrections-default-off). |
 | `TOTK_FRAMEGEN=locked` / `hybrid` / `adaptive` / `interp` | Frame-generation modes; *locked* is the menu's *Interpolation*. The others are opt-in qualification modes with their own required timing settings ([frame-interpolation.md](frame-interpolation.md), APP.md *Device profiles*). |
 | `TOTK_FRAMEGEN_ENGINE=lsfg` (+ `TOTK_LSFG_PERF`, `TOTK_LSFG_FLOW`) | Experimental LSFG frame generation with your own, privately owned DLL; only with the locked timing block. |
 | `TOTK_PSO_PREWARM=0` | Turns off the startup pipeline prewarm from the packaged key list. |

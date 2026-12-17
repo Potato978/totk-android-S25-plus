@@ -399,12 +399,14 @@ def pacing_probe():
 #include <stdlib.h>
 #include <string.h>
 #include "vk_present_slots.h"
+#include "uncapped_display_lock.h"
 #define LOG(...) do { if (0) fprintf(stderr, __VA_ARGS__); } while (0)
 enum { MFX_OFF,MFX_HALF,MFX_30,MFX_MAX };
 #define UNCAPPED_HZ 120
 typedef struct { int interval; } win_t;
 static int g_uncapped,g_paced_hz,g_hz=-1,g_display_mode;
 static int g_use_guest_ticks;
+static int g_uncapped_display_lock, g_uncapped_display_slots, g_uncapped_display_margin;
 static unsigned g_fps_auto_ticks;
 static int display_pace_on,present_slots_on=1,acquire_clock_on_flag,display_pace_ready=1;
 static pthread_mutex_t display_mu=PTHREAD_MUTEX_INITIALIZER;

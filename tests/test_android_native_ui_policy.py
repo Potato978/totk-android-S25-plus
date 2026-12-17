@@ -35,6 +35,7 @@ class AndroidNativeUiPolicy(unittest.TestCase):
 #include <stdio.h>
 #include <string.h>
 #include "vk_present_policy.h"
+#include "android_launch_env.h"
 static int handheld;
 static int runtime_handheld_mode(void) { return handheld; }
 ''' + policy + '''
@@ -80,7 +81,7 @@ int main(int argc,char **argv) {
         flags = [flag for name in ('CPPFLAGS', 'CFLAGS', 'LDFLAGS')
                  for flag in shlex.split(os.environ.get(name, ''))]
         result = subprocess.run([*compiler, '-std=c11', '-O1', '-Wall', '-Wextra', '-Werror',
-                                 *flags, '-I', str(ROOT / 'games/totk/android/gfx'),
+                                 *flags, '-I', str(ROOT / 'games/totk/android/gfx'), '-I', str(ROOT / 'games/totk/runtime'),
                                  str(probe), '-o', str(cls.probe)], capture_output=True, text=True)
         if result.returncode:
             raise AssertionError(result.stdout + result.stderr)
@@ -91,16 +92,29 @@ int main(int argc,char **argv) {
         timeline_end = cls.source.index('typedef struct {', timeline_start)
         timeline_lifecycle = cls.source[timeline_start:timeline_end]
         lifecycle_probe = directory / 'lifecycle_probe.c'
-        lifecycle_probe.write_text('''#include <stdint.h>
+        lifecycle_probe.write_text('''#define __ANDROID__ 1
+#define TOTK_ANDROID_APP 1
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <pthread.h>
+#include <stdatomic.h>
+#include "present_clock.h"
+#include "display_pace.h"
 #include "present_timeline.h"
+#include "present_slack.h"
+static _Atomic int present_slack_on;
+static runtime_present_slack_snapshot present_slack_snapshot;
 static pthread_mutex_t display_mu = PTHREAD_MUTEX_INITIALIZER;
+static int present_slots_on=1,present_slots_auto,display_refresh_observed;
+static unsigned display_callback_calibrated,display_fence_calibrated;
+static int64_t display_period_ns=16666667;
+static uint64_t display_nominal_period_ns=16666667,display_refresh_frame_ns;
+static display_pacer display_clock={.frame_ns=1000};
 static uint64_t lifecycle_now = 1000;
 static int adaptive_lifecycle_calls, adaptive_window, adaptive_paused;
 static uint64_t runtime_now_ns(void) { return ++lifecycle_now; }
-static int runtime_android_adaptive_slots_active(void) { return 1; }
+int runtime_android_adaptive_slots_active(void) { return 1; }
 static void adaptive_lifecycle(int window, int paused) {
     adaptive_lifecycle_calls++; adaptive_window=window; adaptive_paused=paused;
 }
@@ -131,27 +145,32 @@ int main(int argc, char **argv) {
     if (argc != 2) return 2;
     if (!strcmp(argv[1], "timeline-lifecycle")) {
         present_timeline_generation=7; present_timeline_snapshot.count=2;
+        runtime_display_lock_observation published;
         present_timeline_window=1; present_timeline_paused=0;
+        present_slack_on=1; atomic_store(&present_slack_snapshot.count,2);
         present_timeline_lifecycle(-1,1);
         int paused=present_timeline_generation==8 && !present_timeline_snapshot.count &&
             present_timeline_window==1 && present_timeline_paused==1 &&
+            !atomic_load(&present_slack_snapshot.count) && atomic_load(&present_slack_snapshot.sequence)==2 &&
             adaptive_slots_epoch_ns==1001 && adaptive_lifecycle_calls==1 && adaptive_window==-1 && adaptive_paused==1 &&
-            watch_paused==1;
+            watch_paused==1 && runtime_android_display_lock_clock(&published,1000) && published.epoch==8;
         present_timeline_snapshot.count=2;
         present_timeline_lifecycle(0,-1);
         int destroyed=present_timeline_generation==9 && !present_timeline_snapshot.count &&
             !present_timeline_window && present_timeline_paused==1 &&
             adaptive_slots_epoch_ns==1002 && adaptive_lifecycle_calls==2 && adaptive_window==0 && adaptive_paused==-1 &&
-            watch_paused==1;
+            watch_paused==1 && runtime_android_display_lock_clock(&published,1000) && published.epoch==9;
         present_timeline_lifecycle(1,0);
         int resumed=present_timeline_generation==10 && present_timeline_window==1 && !present_timeline_paused &&
             adaptive_slots_epoch_ns==1003 && adaptive_lifecycle_calls==3 && adaptive_window==1 && adaptive_paused==0 &&
-            !watch_paused;
+            !watch_paused && runtime_android_display_lock_clock(&published,1000) && published.epoch==10;
         present_timeline_snapshot.count=2;
         present_timeline_lifecycle(-1,-1);
         printf("%d %d %d %d\\n",paused,destroyed,resumed,
             present_timeline_generation==11 && !present_timeline_snapshot.count &&
-            adaptive_slots_epoch_ns==1004 && adaptive_lifecycle_calls==4 && adaptive_window==-1 && adaptive_paused==-1);
+            adaptive_slots_epoch_ns==1004 && adaptive_lifecycle_calls==4 && adaptive_window==-1 && adaptive_paused==-1 &&
+            runtime_android_display_lock_clock(&published,1000) && published.epoch==11 &&
+            !atomic_load(&present_slack_snapshot.count) && atomic_load(&present_slack_snapshot.sequence)==8);
         return 0;
     }
     if (!strcmp(argv[1], "resize-current")) on_window_resized(&activity, &current_window);
@@ -170,6 +189,7 @@ int main(int argc, char **argv) {
         cls.lifecycle_probe = directory / 'lifecycle_probe'
         result = subprocess.run([*compiler, '-std=c11', '-O1', '-Wall', '-Wextra', '-Werror',
                                  *flags, '-pthread', '-I', str(ROOT / 'games/totk/runtime'),
+                                 '-I', str(ROOT / 'games/totk/android/gfx'),
                                  str(lifecycle_probe), '-o', str(cls.lifecycle_probe)],
                                 capture_output=True, text=True)
         if result.returncode:

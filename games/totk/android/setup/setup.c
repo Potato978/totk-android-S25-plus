@@ -7,6 +7,7 @@
 #include "setup_internal.h"
 #include "totk_pins.h"
 #include "../../runtime/romfs_proof.h"   /* the runtime's RomFS verification record, written after the romfs stage */
+#include "../../runtime/mod_safety.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -356,8 +357,13 @@ static int run_code(Run *u) {
     if (st_path(p, sizeof p, "%s/runtime-tables.bin", gd)) return st_io_fail(c, "open", p);
     if ((rc = st_sha256_file(c, p, tables, NULL))) return rc;
     if (c->pins.tables[0] && strcmp(tables, c->pins.tables)) { setup_fail(c, "hash_mismatch", "runtime-tables.bin does not match the pinned tables"); return -1; }
+    char safety[65];
+    if (st_path(p, sizeof p, "%s/" MOD_SAFETY_NAME, rew)) return st_io_fail(c, "open", MOD_SAFETY_NAME);
+    if ((rc = st_sha256_file(c, p, safety, NULL))) return rc;
+    if (strcmp(safety, TOTK_PIN_ANDROID_MOD_SAFETY_SHA256)) { setup_fail(c, "hash_mismatch", "Exact main safety metadata does not match its pin"); return -1; }
     for (int i = 0; i < 3; i++) { char n[32]; snprintf(n, sizeof n, "%s.patched.bin", modules[i]); if ((rc = commit_file(c, rew, n, REWRITTEN))) return rc; }
     if ((rc = commit_file(c, gd, "runtime-tables.bin", GAME_DATA))) return rc;
+    if ((rc = commit_file(c, rew, MOD_SAFETY_NAME, REWRITTEN))) return rc;
     for (int i = 0; i < 3; i++) memcpy(u->st.rewritten[i], hex[i], 65);
     memcpy(u->st.tables, tables, 65);
     return 0;

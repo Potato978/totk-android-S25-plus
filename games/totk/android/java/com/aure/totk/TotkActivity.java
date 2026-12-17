@@ -3,6 +3,7 @@ package com.aure.totk;
 import android.app.GameManager;
 import android.app.GameState;
 import android.app.NativeActivity;
+import android.media.AudioManager;
 import android.content.Intent;
 import android.content.res.Configuration;
 import android.os.Build;
@@ -31,6 +32,9 @@ public final class TotkActivity extends NativeActivity {
     private TouchOverlay touchOverlay;
     private GameDisplaySleep displaySleep;
     private boolean displayPaused, pauseSavesFlushed;
+    private volatile boolean callPaused;
+    private AudioManager audioManager;
+    private Object callModeListener;
     private AttachedSurfaceControl presentRoot;
     private AttachedSurfaceControl.OnBufferTransformHintChangedListener presentHintListener;
     private long presentEpoch;
@@ -55,7 +59,7 @@ public final class TotkActivity extends NativeActivity {
                 } catch (RuntimeException failed) { Log.w("TotkGame", "Could not open the update menu", failed); }
             }
             boolean single = PresentationController.secondScreen(this, getDisplay()) == DisplayClass.NONE;
-            nativeGameFocus(hasWindowFocus(), single);
+            nativeGameFocus(hasWindowFocus() && !callPaused, single || callPaused);
             checkExitNotice();
         });
     }
@@ -85,6 +89,62 @@ public final class TotkActivity extends NativeActivity {
             }
         } catch (Throwable ignored) {}
         return !"0".equals(System.getenv("TOTK_KEEP_RUNNING_UNFOCUSED"));
+    }
+    private boolean callGuardEnabled() {
+        try {
+            java.io.File env = new java.io.File(getFilesDir(), "game/totk.env");
+            if (env.isFile()) {
+                for (String raw : java.nio.file.Files.readAllLines(env.toPath(), StandardCharsets.UTF_8)) {
+                    String line = raw.trim();
+                    if (line.isEmpty() || line.startsWith("#")) continue;
+                    int eq = line.indexOf('=');
+                    if (eq > 0 && "TOTK_CALL_GUARD".equals(line.substring(0, eq).trim())) {
+                        return !"0".equals(line.substring(eq + 1).trim());
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return !"0".equals(System.getenv("TOTK_CALL_GUARD"));
+    }
+    private void onAudioModeChanged(int mode) {
+        boolean inCall = callGuardEnabled() && (mode == AudioManager.MODE_RINGTONE || mode == AudioManager.MODE_IN_CALL);
+        if (inCall == callPaused) return;
+        callPaused = inCall;
+        if (inCall) {
+            Log.i("TotkGame", "Phone call active (mode=" + mode + "): pausing game and flushing saves");
+            nativeGameFocus(false, true);
+            GameHold.updatePause();
+            GameFeedback f = feedback;
+            if (f != null) f.pause();
+            if (saves != null) saves.flush();
+        } else {
+            Log.i("TotkGame", "Phone call ended (mode=" + mode + "): restoring focus/resume");
+            if (resumed && !displayPaused && !updateOpen && !exitNoticeOpen) {
+                try { getWindow().getDecorView().requestFocus(); } catch (Throwable ignored) {}
+                if (keepRunningUnfocused() || hasWindowFocus()) {
+                    nativeGameFocus(true, false);
+                    GameHold.updatePause();
+                }
+                GameFeedback f = feedback;
+                if (f != null) f.resume();
+            }
+        }
+    }
+    private void registerCallGuard() {
+        if (Build.VERSION.SDK_INT < 31) return;
+        try {
+            audioManager = getSystemService(AudioManager.class);
+            if (audioManager == null) return;
+            AudioManager.OnModeChangedListener listener = this::onAudioModeChanged;
+            callModeListener = listener;
+            audioManager.addOnModeChangedListener(getMainExecutor(), listener);
+            onAudioModeChanged(audioManager.getMode());
+        } catch (Throwable t) { Log.w("TotkGame", "Call guard unavailable", t); }
+    }
+    private void unregisterCallGuard() {
+        if (Build.VERSION.SDK_INT < 31 || audioManager == null || callModeListener == null) return;
+        try { audioManager.removeOnModeChangedListener((AudioManager.OnModeChangedListener) callModeListener); } catch (Throwable ignored) {}
+        callModeListener = null;
     }
     private void mirrorLogToExternal() {
         try {
@@ -222,6 +282,12 @@ public final class TotkActivity extends NativeActivity {
     }
     /** Native-only session proof/events; START and PAUSE enqueue without IO or waits. */
     public static void gameSessionEvent(int event, byte[] log, byte[] data) { ExitNotice.nativeEvent(event, log, data); }
+    /** Called once by the first live native configuration, not from a library constructor. */
+    public boolean consumeModsVanillaOnce() {
+        boolean vanilla = getIntent().getBooleanExtra("com.aure.totk.MODS_VANILLA_ONCE", false);
+        getIntent().removeExtra("com.aure.totk.MODS_VANILLA_ONCE");
+        return vanilla;
+    }
     @Override protected void onCreate(Bundle state) {
         ExitNotice.attach(this);
         super.onCreate(state);
@@ -241,6 +307,7 @@ public final class TotkActivity extends NativeActivity {
         int given = nativeFeedbackEnabled();   // what start_game gave the game (TOTK_RUMBLE / TOTK_GYRO and the hardware)
         if (given != 0 && !isFinishing()) feedback = new GameFeedback(this, given);
         if (!isFinishing()) { try { touchOverlay = new TouchOverlay(this); } catch (Throwable t) { Log.e("TotkGame", "TouchOverlay init failed", t); } }
+        registerCallGuard();
         if (nativeGameDisplayPauseEnabled()) displaySleep = new GameDisplaySleep(this, this::displaySleepChanged);
         if (!updateChecked) {
             updateChecked = true;
@@ -304,14 +371,16 @@ public final class TotkActivity extends NativeActivity {
         super.onConfigurationChanged(config);
         // Moving a task with the menu on top must not bring its background game back over the menu.
         if (resumed) ensureMainDisplay();
-        if (resumed && !displayPaused && !updateOpen && !exitNoticeOpen && keepRunningUnfocused()) nativeGameFocus(true, false);
+        if (resumed && !displayPaused && !callPaused && !updateOpen && !exitNoticeOpen && keepRunningUnfocused()) nativeGameFocus(true, false);
         if (companion != null && getDisplay() != null) companion.onDisplayChanged(getDisplay().getDisplayId());
         if (displaySleep != null) displaySleep.refresh();
+        if (audioManager != null) onAudioModeChanged(audioManager.getMode());
     }
     @Override protected void onResume() {
         super.onResume();
         resumed = true;
         if (displaySleep != null) displaySleep.refresh();
+        if (audioManager != null) onAudioModeChanged(audioManager.getMode());
         if (!displayPaused) {
             pauseSavesFlushed = false;
             if (saves != null) saves.resumed();
@@ -319,7 +388,7 @@ public final class TotkActivity extends NativeActivity {
         applyFrameRateHint();
         GameHold.resumed();
         ensureMainDisplay();
-        if (!displayPaused && !updateOpen && !exitNoticeOpen && keepRunningUnfocused()) nativeGameFocus(true, false);
+        if (!displayPaused && !callPaused && !updateOpen && !exitNoticeOpen && keepRunningUnfocused()) nativeGameFocus(true, false);
         GameFeedback f = feedback;
         if (f != null && !displayPaused) f.resume();
         setAndroidGameState(true);
@@ -346,6 +415,14 @@ public final class TotkActivity extends NativeActivity {
         // Quickstep can leave the live recents tile RESUMED. On one display,
         // focus loss must pause too, and focus return need not call onResume.
         // Never apply that policy to multi-resume on a second display.
+        if (focused && !callPaused) { try { getWindow().getDecorView().requestFocus(); } catch (Throwable ignored) {} }
+        if (callPaused) {
+            nativeGameFocus(false, true);
+            GameHold.updatePause();
+            GameFeedback f = feedback;
+            if (f != null) f.pause();
+            return;
+        }
         if (!displayPaused && !updateOpen && !exitNoticeOpen && keepRunningUnfocused()) {
             nativeGameFocus(true, false);
             GameHold.updatePause();
@@ -382,6 +459,7 @@ public final class TotkActivity extends NativeActivity {
     }
     @Override protected void onDestroy() {
         if (displaySleep != null) { displaySleep.close(); displaySleep = null; }
+        unregisterCallGuard();
         exitNotice.pause();
         bootProgress.pause();
         GameHold.destroyed();

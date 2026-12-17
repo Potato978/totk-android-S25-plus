@@ -19,16 +19,19 @@ class ThermalStep(unittest.TestCase):
             self.skipTest('A native C compiler is required')
         flags = [arg for name in ('CPPFLAGS', 'CFLAGS', 'LDFLAGS')
                  for arg in shlex.split(os.environ.get(name, ''))]
+        dependencies = []
         if patch:
             compat = ROOT / 'games/totk/android/compat/include'
             flags += ['-DTOTK_GAME_V143=1', '-I' + str(compat), '-include',
                       str(compat / 'darwin_compat.h'),
                       '-I' + str(ROOT / 'games/totk/third_party/d2r_gfx/host'),
                       '-I' + str(ROOT / 'games/totk/runtime')]
+            dependencies = [str(ROOT / 'games/totk/runtime/game_data.c'),
+                            str(ROOT / 'games/totk/android/gfx/host_test_support.c')]
         with tempfile.TemporaryDirectory(prefix='thermal-step-') as directory:
             executable = Path(directory) / 'test'
             result = subprocess.run([*compiler, '-std=gnu11', '-D_GNU_SOURCE', '-O2',
-                                     '-Wall', '-Wextra', *flags, str(ROOT / source),
+                                     '-Wall', '-Wextra', *flags, str(ROOT / source), *dependencies,
                                      '-lm', '-pthread', '-o', str(executable)],
                                     capture_output=True, text=True, timeout=60)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

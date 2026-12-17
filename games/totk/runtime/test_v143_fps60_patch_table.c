@@ -181,15 +181,22 @@ static void presenter_floor(void){
     reset_image();
     CHECK(run_patch(),"floor install refused: %s",fail_message?fail_message:"");
     CHECK(runtime_cutscene_present_ticks(1,16666667)==1,"no admitted stamp must keep interval 1");
+    CHECK(!runtime_cutscene_present_floor_active(),"no stamp must leave producer lock admitted");
     atomic_store(cutscene_markers,cutscene_counter());
     CHECK(runtime_cutscene_present_ticks(1,16666667)==1,"a diagnostic marker alone must not floor");
+    CHECK(!runtime_cutscene_present_floor_active(),"diagnostic marker must not inhibit producer lock");
     atomic_store(cutscene_stamp,cutscene_counter());
+    uint64_t decision=atomic_load(&cutscene_diag_decision);
+    CHECK(runtime_cutscene_present_floor_active(),"active scripted camera must inhibit producer lock");
+    CHECK(atomic_load(&cutscene_diag_decision)==decision,"read-only producer query must not change tick diagnostics");
     CHECK(runtime_cutscene_present_ticks(1,16666667)==2,"admitted stamp floors 60 Hz to two ticks");
     CHECK(runtime_cutscene_present_ticks(1,8333333)==4,"admitted stamp floors 120 Hz to four ticks");
     CHECK(runtime_cutscene_present_ticks(3,16666667)==3,"larger requests stay authoritative");
     atomic_store(cutscene_stamp,cutscene_counter()-cutscene_window);
     CHECK(runtime_cutscene_present_ticks(1,16666667)==1,"stamp at the 200 ms window must expire");
+    CHECK(!runtime_cutscene_present_floor_active(),"expired stamp must release producer lock");
     atomic_store(cutscene_stamp,0);
+    CHECK(!runtime_cutscene_present_floor_active(),"cleared stamp must release producer lock");
 }
 
 /* Real frame-step (with and without the adaptive capture store) and output-size

@@ -88,6 +88,13 @@ static off_t AAsset_getLength(AAsset *asset) {
 static int AAsset_read(AAsset *asset, void *data, size_t size) { return (int)fread(data, 1, size, asset); }
 static void AAsset_close(AAsset *asset) { assert(!fclose(asset)); }
 static char g_data[1024], g_rewritten[1200];
+#include "mod_launch.h"
+/* Launch/boot policy is exercised by test_mod_boot; this fixture does not enter JNI. */
+static void mods_boot_stop(void) {}
+static void mods_boot_watch(const char *priv) { (void)priv; }
+static int mods_launch_config(const ANativeActivity *a,const char *version) {
+    (void)a;return mods_launch_env(g_data,version,0);
+}
 static const char *expected;
 static unsigned phase, probes;
 static uint32_t observed_chip;

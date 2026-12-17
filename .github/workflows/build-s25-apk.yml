@@ -1,24 +1,25 @@
 name: Build TotK Native APK (Galaxy S25+ Optimized)
 
 on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "**.md"
   workflow_dispatch:
     inputs:
-      merge_pr_45:
-        description: "Merge PR #45 (TKMM RomFS mod & IPS patch importer)"
-        type: boolean
-        default: true
       merge_pr_46:
         description: "Merge PR #46 (Lossless.dll / Lossless Scaling frame generation menu)"
         type: boolean
         default: true
       s25_opt:
-        description: "Enable S25+ Oryon v2 compiler flags (-O3, ThinLTO, ARMv8.6-A)"
+        description: "Enable S25+ Oryon v2 compiler flags (-O3, ThinLTO, ARMv8.4-A)"
         type: boolean
         default: true
       version_name:
-        description: "APK versionName (e.g. 1.0.2-s25)"
+        description: "APK versionName (e.g. 1.3.0-s25)"
         type: string
-        default: "1.1.0-s25"
+        default: "1.3.0-s25"
 
 permissions:
   contents: read
@@ -34,10 +35,9 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Merge selected upstream PRs (#45, #46; #43 & #44 are baked in)
+      - name: Merge selected upstream PR (#46; native Mods manager from PR #58 is now built into v1.3.0)
         env:
-          MERGE_45: ${{ inputs.merge_pr_45 }}
-          MERGE_46: ${{ inputs.merge_pr_46 }}
+          MERGE_46: ${{ github.event_name == 'push' && 'true' || inputs.merge_pr_46 }}
         run: |
           set -euo pipefail
           git config user.name "totk-s25-builder"
@@ -218,7 +218,6 @@ jobs:
             fi
           }
 
-          [ "${MERGE_45}" = "true" ] && merge_pr 45
           [ "${MERGE_46}" = "true" ] && merge_pr 46
           echo "Merged commit HEAD: $(git rev-parse --short HEAD)"
 
@@ -368,8 +367,8 @@ jobs:
       - name: Build and audit TotK Native S25+ APK
         env:
           SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD || env.SIGNING_KEY_PASSWORD }}
-          S25_OPT: ${{ inputs.s25_opt }}
-          VERSION_NAME: ${{ inputs.version_name }}
+          S25_OPT: ${{ github.event_name == 'push' && 'true' || inputs.s25_opt }}
+          VERSION_NAME: ${{ inputs.version_name || '1.3.0-s25' }}
         run: |
           set -euo pipefail
           EXTRA_ARGS=()

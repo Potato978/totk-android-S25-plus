@@ -17,3 +17,5 @@ int runtime_menu_capture_state(void);
  * No rewritten guest time, locks or waits; other versions omit this optional
  * symbol, which shared NVN code imports weakly. */
 unsigned runtime_cutscene_present_ticks(unsigned ticks, uint64_t refresh_ns);
+/* Read-only admission for producer clocks; leaves tick diagnostics untouched. */
+int runtime_cutscene_present_floor_active(void);

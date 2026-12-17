@@ -55,6 +55,12 @@ static _Atomic int cpu_split_applied;
 static totk_live_cache cpu_split_live;
 static int target_pct_launch = 90, target_pct_applied = 90;
 static totk_live_cache target_pct_live;
+/* TOTK_ADPF_PRODUCER_PERIOD (launch only, default on; =0 restores the native period): the span target follows a
+ * configured producer ceiling below 60 Hz (TOTK_UNCAPPED=1 with TOTK_UNCAPPED_HZ=30..59, the 40 fps choice) instead
+ * of the native 16.7ms period. */
+static int producer_hz;
+static int producer_period_on(void) { const char *s = getenv("TOTK_ADPF_PRODUCER_PERIOD"); return !s || strcmp(s, "0"); }
+static int64_t span_target(int pct) { return totk_adpf_span_target_hz(fps60, framegen, pct, producer_hz); }
 static _Atomic uint64_t frame_start, gpu_published;
 static totk_adpf_pacing span_pacing;
 static totk_adpf_pacing span_queue_wait;
@@ -70,7 +76,7 @@ static uint64_t mono_ns(void) {
 }
 static int span_on(void) { return mode && totk_live_cached(&span_live, "TOTK_ADPF_GPU", span_launch) != 0; }
 static void log_span(int on, const char *when) {
-    int64_t target = !mode ? 0 : on ? totk_adpf_span_target(fps60, framegen, target_pct_applied) : mode == 1 ? legacy_target : session.target;
+    int64_t target = !mode ? 0 : on ? span_target(target_pct_applied) : mode == 1 ? legacy_target : session.target;
     fprintf(stderr, "[totk-perf] TOTK_ADPF_GPU=%d (%s): %s; target %.3fms%s\n", on, when,
         !mode ? "no ADPF session (TOTK_ADPF=0)" :
         !on ? (mode == 2 ? "off, wait-stripped present interval" : "off, raw present interval") :
@@ -95,6 +101,12 @@ static void log_refinements(void) {
         "CPU=span minus present/texture queue wait; total unchanged" : "unavailable (no API35 report2), no-op");
     fprintf(stderr, "[totk-perf] TOTK_ADPF_TARGET_PCT=%d (launch, live): configured period margin; needs TOTK_ADPF_GPU=1%s\n",
         target_pct_applied, mode ? "" : "; no ADPF session, no-op");
+    int requested = producer_period_on();
+    if (producer_hz || getenv("TOTK_ADPF_PRODUCER_PERIOD"))
+        fprintf(stderr, "[totk-perf] TOTK_ADPF_PRODUCER_PERIOD=%d (launch; default 1, =0 off): %s%s\n", requested,
+            producer_hz ? "span target follows the producer ceiling" : !requested ? "off, native period" :
+            "no producer ceiling in 30..59 Hz (needs TOTK_UNCAPPED=1 and TOTK_UNCAPPED_HZ=30..59), native period",
+            producer_hz ? (framegen || !fps60 ? " (inactive: needs TOTK_FPS60=1 without frame generation)" : "") : "");
 }
 static void configure(void) {
     const char *request = getenv("TOTK_ADPF"), *target = getenv("TOTK_ADPF_TARGET_MS");
@@ -137,6 +149,9 @@ static void configure(void) {
         target_pct_launch = 90;
     }
     target_pct_applied = target_pct_launch;
+    int ceiling;
+    if (producer_period_on() && is_one("TOTK_UNCAPPED") && cap && totk_live_decimal(cap, 30, 59, &ceiling))
+        producer_hz = ceiling;
     const char *slack = getenv("TOTK_ACQUIRE_SLACK");
     lattice = is_one("TOTK_PRESENT_SLOTS") || physical_clock;
     lattice |= slack && strcmp(slack, "0");
@@ -252,7 +267,7 @@ void totk_perf_render(uint64_t interval_ns) {
     unsigned changes = 0;
     if (!session.attempted) {
         int32_t tid = (int32_t)syscall(SYS_gettid);
-        changes = totk_adpf_sync(&session, &api, &tid, 1, span_applied ? totk_adpf_span_target(fps60, framegen, target_pct_applied) : legacy_target);
+        changes = totk_adpf_sync(&session, &api, &tid, 1, span_applied ? span_target(target_pct_applied) : legacy_target);
     }
     /* Legacy accepted intervals up to one second, including intentional pacing. */
     if (!span_applied && session.session && interval_ns && interval_ns < 1000000000ull && api.report(session.session, (int64_t)interval_ns))
@@ -386,7 +401,7 @@ void totk_perf_frame(uint64_t now, uint64_t period, uint64_t pacing, int guest_i
     if (pct != target_pct_applied) {
         target_pct_applied = pct; load_history.over = 0;
         fprintf(stderr, "[totk-perf] TOTK_ADPF_TARGET_PCT=%d (live): target %.3fms; needs TOTK_ADPF_GPU=1\n",
-            pct, totk_adpf_span_target(fps60, framegen, pct) / 1e6);
+            pct, span_target(pct) / 1e6);
     }
     if (span != span_applied) {
         span_applied = span; memset(&span_stats, 0, sizeof span_stats);
@@ -396,7 +411,7 @@ void totk_perf_frame(uint64_t now, uint64_t period, uint64_t pacing, int guest_i
         log_span(span, "live");
         start = 0;   /* this frame's start may predate the switch: the next frame is the first whole one */
     }
-    if (span) target = totk_adpf_span_target(fps60, framegen, target_pct_applied);
+    if (span) target = span_target(target_pct_applied);
     else if (mode == 1) target = legacy_target;
     if (mode == 1) {
         if (session.count && target != session.target)

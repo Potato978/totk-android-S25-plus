@@ -40,11 +40,12 @@ public class Activity extends android.content.Context {
     'android/app/NativeActivity.java': '''package android.app;
 public class NativeActivity extends Activity {
  public static Runnable initialize;public static boolean initialized;
+ private android.content.Intent intent=new android.content.Intent();public android.content.Intent getIntent(){return intent;}
  protected void onCreate(android.os.Bundle b){initialize.run();initialized=true;}
  protected void onResume(){com.aure.totk.StartupProbe.lifecycle(false);}
  protected void onPause(){com.aure.totk.StartupProbe.lifecycle(true);com.aure.totk.TotkActivity.gameSessionEvent(1,null,null);}
  protected void onDestroy(){destroyed=true;}protected void onStop(){com.aure.totk.StartupProbe.lifecycle(true);}
- protected void onNewIntent(android.content.Intent i){}public void setIntent(android.content.Intent i){}
+ protected void onNewIntent(android.content.Intent i){}public void setIntent(android.content.Intent i){intent=i;}
  public void onConfigurationChanged(android.content.res.Configuration c){}
  public boolean hasWindowFocus(){return true;}
  public void onWindowFocusChanged(boolean f){}public void onTopResumedActivityChanged(boolean t){}

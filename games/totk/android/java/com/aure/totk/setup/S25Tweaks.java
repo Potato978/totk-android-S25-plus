@@ -63,6 +63,10 @@ final class S25Tweaks {
                 "Prevents freezing when pulling down notifications, changing volume, or clicking outside DeX window",
                 new String[]{"On (Default)", "Off (Pause on Focus Loss)"},
                 new String[]{"", "0"}));
+        entries.add(new Entry("TOTK_CALL_GUARD", "Auto-Pause & Save Flush on Phone Calls",
+                "Automatically pauses the game and flushes saves when a phone call rings in DeX, then restores focus after",
+                new String[]{"On (Default)", "Off"},
+                new String[]{"", "0"}));
         entries.add(new Entry("TOTK_ASPECT", "Screen Aspect Ratio",
                 "Fill the Galaxy S25+ display without side black bars",
                 new String[]{"16:9 (Default)", "19.5:9 (S25+ Fullscreen)", "21:9 (Ultrawide)"},
