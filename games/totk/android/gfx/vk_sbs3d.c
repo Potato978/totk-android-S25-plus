@@ -30,6 +30,7 @@ typedef struct {
 } sbs_push;
 
 static struct {
+    _Atomic int inited;
     _Atomic int mode;
     _Atomic uint32_t depth_bits; /* float 0..100 stored as u32 bits */
     _Atomic uint32_t conv_bits;  /* float 0..100 stored as u32 bits */
@@ -262,6 +263,7 @@ static int sbs_ensure_ready(void) {
 }
 
 void vk_sbs3d_init(void) {
+    if (atomic_exchange_explicit(&S3D.inited, 1, memory_order_acq_rel)) return;
     int mode = VK_SBS3D_OFF;
     float depth = 40.0f;
     float conv = 35.0f;
@@ -307,6 +309,7 @@ int vk_sbs3d_is_full(uint32_t win_w, uint32_t win_h) {
 }
 
 void vk_sbs3d_set(int mode, float depth_pct, float conv_pct) {
+    atomic_store_explicit(&S3D.inited, 1, memory_order_release);
     if (mode < VK_SBS3D_OFF || mode > VK_SBS3D_AUTO) mode = VK_SBS3D_OFF;
     depth_pct = clampf(isfinite(depth_pct) ? depth_pct : 40.0f, 0.0f, 100.0f);
     conv_pct  = clampf(isfinite(conv_pct)  ? conv_pct  : 35.0f, 0.0f, 100.0f);
@@ -317,6 +320,7 @@ void vk_sbs3d_set(int mode, float depth_pct, float conv_pct) {
 }
 
 void vk_sbs3d_get(int *mode, float *depth_pct, float *conv_pct) {
+    if (!atomic_load_explicit(&S3D.inited, memory_order_acquire)) vk_sbs3d_init();
     if (mode) *mode = atomic_load_explicit(&S3D.mode, memory_order_acquire);
     if (depth_pct) *depth_pct = u2f(atomic_load_explicit(&S3D.depth_bits, memory_order_relaxed));
     if (conv_pct) *conv_pct = u2f(atomic_load_explicit(&S3D.conv_bits, memory_order_relaxed));

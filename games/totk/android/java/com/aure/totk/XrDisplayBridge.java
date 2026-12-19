@@ -58,6 +58,7 @@ final class XrDisplayBridge implements DisplayManager.DisplayListener {
     private FrameLayout phoneBackdrop;
     private TextView phoneBackdropLabel;
     private boolean closed;
+    private String lastError = "";
 
     XrDisplayBridge(Activity activity, Listener listener) {
         this.activity = activity;
@@ -92,9 +93,21 @@ final class XrDisplayBridge implements DisplayManager.DisplayListener {
         notifyStateChanged();
     }
 
+    void onActivityResumed() {
+        if (closed) return;
+        if ((autoMode || enabled) && !isAttached()) {
+            main.postDelayed(() -> {
+                if (closed || isAttached()) return;
+                if (autoMode) checkAutoAttach();
+                else if (enabled) refresh();
+            }, 250);
+        }
+    }
+
     void setEnabled(boolean enable) {
         if (closed) return;
         this.enabled = enable;
+        this.lastError = "";
         if (enable) {
             maybeSwitchAirTo3d();
             refresh();
@@ -167,6 +180,7 @@ final class XrDisplayBridge implements DisplayManager.DisplayListener {
         int h = m != null ? m.getPhysicalHeight() : 0;
         String hidNote = xrealHid.getLastStatus();
         String suffix = (hidNote != null && !hidNote.isEmpty()) ? " · " + hidNote : "";
+        if (lastError != null && !lastError.isEmpty()) suffix += " · ERR: " + lastError;
         if (isAttached()) {
             int aw = activeWidth > 0 ? activeWidth : w;
             int ah = activeHeight > 0 ? activeHeight : h;
@@ -197,13 +211,26 @@ final class XrDisplayBridge implements DisplayManager.DisplayListener {
         }
         detach();
         try {
-            presentation = new XrPresentation(activity, ext);
-            presentation.show();
+            lastError = "";
+            final XrPresentation next = new XrPresentation(activity, ext);
+            next.setOnDismissListener(d -> {
+                if (presentation == next) {
+                    presentation = null;
+                    activeDisplayId = -1;
+                    activeWidth = activeHeight = 0;
+                    updatePhoneBackdrop();
+                    notifyAttachIfChanged(false, 0, 0);
+                    notifyStateChanged();
+                }
+            });
+            next.show();
+            presentation = next;
             activeDisplayId = ext.getDisplayId();
             updatePhoneBackdrop();
             Log.i(TAG, "Opened direct XR Presentation on display " + activeDisplayId + " (" + ext.getName() + ")");
         } catch (Throwable t) {
             Log.e(TAG, "Failed to open XR Presentation", t);
+            lastError = t.getClass().getSimpleName() + (t.getMessage() != null ? ": " + t.getMessage() : "");
             presentation = null;
             activeDisplayId = -1;
             updatePhoneBackdrop();
@@ -346,9 +373,7 @@ final class XrDisplayBridge implements DisplayManager.DisplayListener {
             super.onCreate(savedInstanceState);
             if (getWindow() != null) {
                 getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
-                        | WindowManager.LayoutParams.FLAG_FULLSCREEN
-                        | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS);
-                applyPreferredMode(targetDisplay);
+                        | WindowManager.LayoutParams.FLAG_FULLSCREEN);
             }
             FrameLayout root = new FrameLayout(getContext());
             root.setBackgroundColor(Color.BLACK);
@@ -361,6 +386,8 @@ final class XrDisplayBridge implements DisplayManager.DisplayListener {
 
         void applyPreferredMode(Display d) {
             if (getWindow() == null || d == null) return;
+            Display.Mode cur = d.getMode();
+            if (cur != null && cur.getPhysicalWidth() >= 3800) return;
             Display.Mode best3840 = null;
             for (Display.Mode m : d.getSupportedModes()) {
                 int w = m.getPhysicalWidth(), h = m.getPhysicalHeight();

@@ -413,6 +413,7 @@ public final class TotkActivity extends NativeActivity {
         if (!displayPaused && !callPaused && !updateOpen && !exitNoticeOpen && keepRunningUnfocused()) nativeGameFocus(true, false);
         GameFeedback f = feedback;
         if (f != null && !displayPaused) f.resume();
+        if (xrBridge != null) xrBridge.onActivityResumed();
         setAndroidGameState(true);
         if (!displayPaused) bootProgress.resume();
         showUpdate();
@@ -480,6 +481,7 @@ public final class TotkActivity extends NativeActivity {
         super.onStop();
     }
     @Override protected void onDestroy() {
+        if (sbs3dOverlay != null) { sbs3dOverlay.destroy(); sbs3dOverlay = null; }
         if (xrBridge != null) { xrBridge.close(); xrBridge = null; }
         if (displaySleep != null) { displaySleep.close(); displaySleep = null; }
         unregisterCallGuard();

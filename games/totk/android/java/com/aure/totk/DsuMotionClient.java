@@ -29,6 +29,7 @@ public final class DsuMotionClient {
     private long lastButtonMask = 0L;
     private boolean lastSticksNonZero = false;
     private boolean lastSbsChord = false;
+    private long lastSbsChordMs = 0L;
     void setAxisMode(String mode) { this.axisMode = mode == null ? "" : mode; }
     void setGamepadEnabled(boolean enabled) { this.gamepadEnabled = enabled; if (!enabled) releaseGamepad(); }
     void setSwapFace(boolean swap) { this.swapFace = swap; }
@@ -91,11 +92,15 @@ public final class DsuMotionClient {
             if (west)  mask |= (1L << 3); // Y
         }
 
-        // L3 + R3 chord opens live 3D (SBS) menu even over DSU without Shizuku
+        // L3 + R3 chord opens live 3D (SBS) menu even over DSU without Shizuku (1s debounce)
         boolean chord = (mask & ((1L << 4) | (1L << 5))) == ((1L << 4) | (1L << 5));
         if (chord && !lastSbsChord) {
-            Runnable cb = sbsChordCallback;
-            if (cb != null) cb.run();
+            long nowMs = SystemClock.elapsedRealtime();
+            if (nowMs - lastSbsChordMs >= 1000L) {
+                lastSbsChordMs = nowMs;
+                Runnable cb = sbsChordCallback;
+                if (cb != null) cb.run();
+            }
         }
         lastSbsChord = chord;
 

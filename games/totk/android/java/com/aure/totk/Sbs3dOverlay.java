@@ -5,7 +5,9 @@ import android.app.AlertDialog;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.graphics.Color;
+import android.graphics.PixelFormat;
 import android.graphics.Typeface;
+import android.os.IBinder;
 import android.graphics.drawable.GradientDrawable;
 import android.util.Log;
 import android.view.Display;
@@ -47,7 +49,11 @@ final class Sbs3dOverlay {
     private final Activity activity;
     private final XrDisplayBridge xrBridge;
     private final float dp;
+    private final WindowManager wm;
     private TextView pillButton;
+    private WindowManager.LayoutParams pillParams;
+    private boolean pillAttached;
+    private boolean destroyed;
     private AlertDialog dialog;
 
     private int mode = MODE_OFF;
@@ -61,6 +67,7 @@ final class Sbs3dOverlay {
     Sbs3dOverlay(Activity activity, XrDisplayBridge xrBridge) {
         this.activity = activity;
         this.xrBridge = xrBridge;
+        this.wm = activity.getWindowManager();
         this.dp = activity.getResources().getDisplayMetrics().density;
         loadInitialState();
         attachPillButton();
@@ -97,14 +104,14 @@ final class Sbs3dOverlay {
 
     private void attachPillButton() {
         View decor = activity.getWindow() != null ? activity.getWindow().getDecorView() : null;
-        if (!(decor instanceof ViewGroup)) return;
+        if (decor == null || wm == null) return;
 
         pillButton = new TextView(activity);
         pillButton.setText("3D");
         pillButton.setTextSize(12f);
         pillButton.setTypeface(Typeface.DEFAULT_BOLD);
         pillButton.setGravity(Gravity.CENTER);
-        pillButton.setPadding(px(10), px(4), px(10), px(4));
+        pillButton.setPadding(px(12), px(6), px(12), px(6));
         pillButton.setFocusable(false);
         pillButton.setFocusableInTouchMode(false);
         pillButton.setOnClickListener(v -> showDialog());
@@ -116,18 +123,57 @@ final class Sbs3dOverlay {
         });
         updatePillStyle();
 
-        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.gravity = Gravity.TOP | Gravity.END;
-        lp.topMargin = px(10);
-        lp.rightMargin = px(72);
-        ((ViewGroup) decor).addView(pillButton, lp);
+        pillParams = new WindowManager.LayoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_PANEL,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                        | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT);
+        pillParams.gravity = Gravity.TOP | Gravity.END;
+        pillParams.x = px(28);
+        pillParams.y = px(18);
+
+        Runnable tryAttach = new Runnable() {
+            int attempts = 0;
+            @Override public void run() {
+                if (destroyed || pillAttached || activity.isFinishing() || activity.isDestroyed()) return;
+                IBinder token = decor.getWindowToken();
+                if (token == null) {
+                    if (++attempts < 40) decor.postDelayed(this, 100);
+                    return;
+                }
+                pillParams.token = token;
+                try {
+                    wm.addView(pillButton, pillParams);
+                    pillAttached = true;
+                } catch (Throwable t) {
+                    Log.w("TotkSbs3d", "Failed to attach floating 3D pill", t);
+                }
+            }
+        };
+        decor.post(tryAttach);
+    }
+
+    void destroy() {
+        destroyed = true;
+        if (dialog != null && dialog.isShowing()) {
+            try { dialog.dismiss(); } catch (Throwable ignored) {}
+        }
+        dialog = null;
+        if (pillAttached && pillButton != null && wm != null) {
+            try { wm.removeViewImmediate(pillButton); } catch (Throwable ignored) {}
+            pillAttached = false;
+        }
     }
 
     private void updatePillStyle() {
         if (pillButton == null) return;
         boolean on = mode != MODE_OFF;
-        pillButton.setText(on ? (mode == MODE_FULL ? "3D FULL" : (mode == MODE_AUTO ? "3D AUTO" : "3D SBS")) : "3D");
+        boolean xr = xrBridge != null && xrBridge.isAttached();
+        String lbl = on ? (mode == MODE_FULL ? "3D FULL" : (mode == MODE_AUTO ? "3D AUTO" : "3D SBS")) : "3D";
+        pillButton.setText(xr ? ("XR " + lbl) : lbl);
         pillButton.setTextColor(on ? Color.WHITE : 0xCCFFFFFF);
         GradientDrawable bg = new GradientDrawable();
         bg.setCornerRadius(px(12));
@@ -147,6 +193,7 @@ final class Sbs3dOverlay {
 
     void onDisplayChanged() {
         applyDisplayMode();
+        updatePillStyle();
         if (dialog != null && dialog.isShowing() && dialogRefreshHook != null) {
             dialogRefreshHook.run();
         }
