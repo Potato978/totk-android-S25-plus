@@ -652,6 +652,9 @@ static int vma_worker_activity(vma_worker_sample *sample, uint64_t now) {
     nvn_map_warn_cadence_boost(&sample->cadence, now);
     return 1;
 }
+#ifdef __linux__
+static uint64_t vma_coalesce_maybe(uint64_t maps, uint64_t maximum);
+#endif
 static void vma_worker_poll(vma_worker_sample *sample, int lag_scan, unsigned requests, int warn_due) {
     uint64_t start = vma_clock_ns();
     int scanned = lag_scan;
@@ -700,6 +703,12 @@ static void vma_worker_poll(vma_worker_sample *sample, int lag_scan, unsigned re
     if (scanned && g_map_warn_enabled)
         jump_rows = nvn_map_warn_cadence_sample(&sample->cadence, sample->maps,
             sample->maximum ? sample->maximum : 65530, sample->completed_ns);
+#ifdef __linux__
+    if (scanned && sample->maps) {
+        uint64_t after_maps = vma_coalesce_maybe(sample->maps, sample->maximum);
+        if (after_maps) sample->maps = after_maps;
+    }
+#endif
     if (warn_due) {
         map_warn_sample(sample->maps, sample->maximum);
     }
@@ -1208,6 +1217,145 @@ void nvn_dirty_lag_vma_drain(void) {
     /* Same one-shot cutover, outside g_slot_mu: publish actual post-drain counts for its diagnostic. */
     nvn_dirty_lag_vma_refresh();
 }
+#ifdef __linux__
+static uint64_t g_vma_coalesce_next_ns;
+static int g_vma_coalesce_inited;
+static int g_vma_coalesce_enabled = 1;
+static unsigned g_vma_coalesce_percent = 75;
+
+static void vma_coalesce_init(void) {
+    if (g_vma_coalesce_inited) return;
+    g_vma_coalesce_inited = 1;
+    const char *en = getenv("TOTK_VMA_COALESCE");
+    if (en && *en && strcmp(en, "0") == 0) g_vma_coalesce_enabled = 0;
+    const char *pct = getenv("TOTK_VMA_COALESCE_PERCENT");
+    if (pct && *pct) {
+        char *end = NULL;
+        unsigned long v = strtoul(pct, &end, 10);
+        if (end != pct && !*end && v >= 30 && v <= 95) g_vma_coalesce_percent = (unsigned)v;
+    }
+}
+
+/* Safely unprotects non-exact (non-writeback, non-inflight-GPU) dirty-tracked pages back to RW so the
+   Linux kernel merges fragmented pool VMAs back down. Leaves WATCH_EXACT pages and in-flight lag units untouched. */
+static uint64_t vma_coalesce_maybe(uint64_t maps, uint64_t maximum) {
+    vma_coalesce_init();
+    if (!g_vma_coalesce_enabled) return 0;
+    uint64_t effective_max = maximum ? maximum : 65530;
+    if (maps * 100 < effective_max * g_vma_coalesce_percent) return 0;
+    uint64_t now = vma_clock_ns();
+    if (now < g_vma_coalesce_next_ns) return 0;
+
+    uint64_t pages_freed = 0, runs_freed = 0, units_skipped_inflight = 0;
+    pthread_mutex_lock(&g_slot_mu);
+    int count = atomic_load(&g_nr);
+    for (int i = 0; i < count; i++) {
+        range_t *r = &g_r[i];
+        if (!atomic_load_explicit(&r->live, memory_order_acquire)) continue;
+        uintptr_t np = range_pages(r);
+        if (r->lag) {
+            uint64_t done = atomic_load_explicit(&g_lag_done, memory_order_acquire);
+            uintptr_t units = (np + g_unit - 1) / g_unit;
+            for (uintptr_t u = 0; u < units; u++) {
+                lag_unit_t *lu = &r->lag[u];
+                uint64_t old = atomic_load_explicit(&lu->gate, memory_order_acquire);
+                if ((old & LAG_STATE_MASK) == LAG_BUSY) continue;
+                if ((old >> 2) > done) { units_skipped_inflight++; continue; }
+                uintptr_t first = u * g_unit, last = first + g_unit;
+                if (last > np) last = np;
+                int has_prot = 0;
+                for (uintptr_t p = first; p < last; p++) {
+                    if (!(atomic_load_explicit(&r->exact[p], memory_order_relaxed) & WATCH_EXACT) &&
+                        atomic_load_explicit(&r->state[p], memory_order_relaxed) == PG_PROT) {
+                        has_prot = 1; break;
+                    }
+                }
+                if (!has_prot) continue;
+                uint64_t busy = (old & ~(uint64_t)LAG_STATE_MASK) | LAG_BUSY;
+                if (!atomic_compare_exchange_strong(&lu->gate, &old, busy)) continue;
+                if ((old >> 2) > atomic_load_explicit(&g_lag_done, memory_order_acquire)) {
+                    lag_unlock(r, u, old);
+                    units_skipped_inflight++;
+                    continue;
+                }
+                int unit_changed = 0;
+                uintptr_t run = 0; int open = 0;
+                for (uintptr_t p = first; p <= last; p++) {
+                    uint8_t st = PG_PROT;
+                    int took = p < last &&
+                               !(atomic_load(&r->exact[p]) & WATCH_EXACT) &&
+                               atomic_compare_exchange_strong(&r->state[p], &st, PG_BUSY);
+                    if (took && !open) { run = p; open = 1; }
+                    if (!took && open) {
+                        int ok = mp(unit_addr(r, run), unit_len(r, run, p - run), PROT_READ | PROT_WRITE, NVN_DIRTY_MP_DRAIN);
+                        if (ok) {
+                            uint64_t g = atomic_fetch_add(&g_now, 1) + 1;
+                            for (uintptr_t k = run; k < p; k++) {
+                                atomic_store(&r->gen[k], g);
+                                atomic_store(&r->exact[k], 0);
+                            }
+                            uint64_t l = atomic_load(&r->latest);
+                            while (l < g && !atomic_compare_exchange_weak(&r->latest, &l, g)) {}
+                            atomic_fetch_add(&g_now, 1);
+                            for (uintptr_t k = run; k < p; k++) atomic_store(&r->state[k], PG_NONE);
+                            pages_freed += (uint64_t)(p - run);
+                            runs_freed++;
+                            unit_changed = 1;
+                        } else {
+                            for (uintptr_t k = run; k < p; k++) atomic_store(&r->state[k], PG_PROT);
+                        }
+                        open = 0;
+                    }
+                }
+                lag_unlock(r, u, unit_changed ? (old & ~(uint64_t)LAG_STATE_MASK) : old);
+            }
+        } else {
+            uintptr_t run = 0; int open = 0;
+            for (uintptr_t p = 0; p <= np; p++) {
+                uint8_t st = PG_PROT;
+                int took = p < np &&
+                           !(atomic_load(&r->exact[p]) & WATCH_EXACT) &&
+                           atomic_compare_exchange_strong(&r->state[p], &st, PG_BUSY);
+                if (took && !open) { run = p; open = 1; }
+                if (!took && open) {
+                    int ok = mp(r->base + (run << g_shift), (p - run) << g_shift, PROT_READ | PROT_WRITE, NVN_DIRTY_MP_DRAIN);
+                    if (ok) {
+                        uint64_t g = atomic_fetch_add(&g_now, 1) + 1;
+                        for (uintptr_t k = run; k < p; k++) {
+                            atomic_store(&r->gen[k], g);
+                            atomic_store(&r->exact[k], 0);
+                        }
+                        uint64_t l = atomic_load(&r->latest);
+                        while (l < g && !atomic_compare_exchange_weak(&r->latest, &l, g)) {}
+                        atomic_fetch_add(&g_now, 1);
+                        for (uintptr_t k = run; k < p; k++) atomic_store(&r->state[k], PG_NONE);
+                        pages_freed += (uint64_t)(p - run);
+                        runs_freed++;
+                    } else {
+                        for (uintptr_t k = run; k < p; k++) atomic_store(&r->state[k], PG_PROT);
+                    }
+                    open = 0;
+                }
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_slot_mu);
+
+    /* Outside g_slot_mu: re-sample & log VMA class breakdown so we can see tracked vs driver VMAs. */
+    nvn_dirty_lag_vma_report();
+    uint64_t after_maps = atomic_load(&g_vma_count);
+    long long freed_maps = (long long)maps - (long long)after_maps;
+    unsigned cooldown_s = freed_maps >= 256 ? 30u : 120u;
+    g_vma_coalesce_next_ns = vma_clock_ns() + (uint64_t)cooldown_s * 1000000000ULL;
+    LOG("[vma-coalesce] maps %llu -> %llu (freed %lld, threshold %u%% of %llu), unprotected %llu pages in %llu runs (skipped %llu inflight lag units), next_cooldown=%us",
+        (unsigned long long)maps, (unsigned long long)after_maps, freed_maps,
+        g_vma_coalesce_percent, (unsigned long long)effective_max,
+        (unsigned long long)pages_freed, (unsigned long long)runs_freed,
+        (unsigned long long)units_skipped_inflight, cooldown_s);
+    return after_maps;
+}
+#endif
+
 /* Include the already-owned fault/prepared page in its unit's contiguous permission run. Excluding
    it used to split an ordinary interior write into before/after/page mprotects (three mmap write locks).
    Other exact-watch pages and pages owned by another operation remain barriers, not writable neighbours. */
