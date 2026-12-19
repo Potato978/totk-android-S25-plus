@@ -187,7 +187,14 @@ final class XrDisplayBridge implements DisplayManager.DisplayListener {
             return (airTag != null ? airTag : "XR Direct") + " Active: " + aw + "x" + ah
                     + (aw >= 3800 ? " (Full-SBS)" : "") + suffix;
         }
-        return (airTag != null ? airTag : "XR Glasses") + " Ready: " + w + "x" + h + suffix;
+        boolean inPres = false;
+        if (dm != null) {
+            for (Display pd : dm.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION)) {
+                if (pd != null && pd.getDisplayId() == ext.getDisplayId()) { inPres = true; break; }
+            }
+        }
+        return (airTag != null ? airTag : "XR Glasses") + " Ready: " + w + "x" + h
+                + " [id=" + ext.getDisplayId() + ", pres=" + (inPres ? "Y" : "N") + "]" + suffix;
     }
 
     void refresh() {
@@ -215,6 +222,8 @@ final class XrDisplayBridge implements DisplayManager.DisplayListener {
             final XrPresentation next = new XrPresentation(activity, ext);
             next.setOnDismissListener(d -> {
                 if (presentation == next) {
+                    Log.w(TAG, "XR Presentation dismissed by system (displayId=" + activeDisplayId + ")");
+                    if (lastError.isEmpty()) lastError = "Presentation dismissed by OS";
                     presentation = null;
                     activeDisplayId = -1;
                     activeWidth = activeHeight = 0;
@@ -372,8 +381,7 @@ final class XrDisplayBridge implements DisplayManager.DisplayListener {
         @Override protected void onCreate(Bundle savedInstanceState) {
             super.onCreate(savedInstanceState);
             if (getWindow() != null) {
-                getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
-                        | WindowManager.LayoutParams.FLAG_FULLSCREEN);
+                getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             }
             FrameLayout root = new FrameLayout(getContext());
             root.setBackgroundColor(Color.BLACK);

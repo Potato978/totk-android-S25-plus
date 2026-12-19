@@ -53,10 +53,12 @@ public final class DsuMotionClient {
 
     private void processGamepad(ByteBuffer bb) {
         if (!gamepadEnabled) return;
-        int b1 = bb.get(32) & 0xff;
-        int b2 = bb.get(33) & 0xff;
-        int r2Analog = bb.get(50) & 0xff;
-        int l2Analog = bb.get(51) & 0xff;
+        // Cemuhook DSU 0x100002 layout: bytes 32..35 = uint32 packetNumber!
+        // Buttons start at byte 36, sticks at 40..43, analog R2/L2 at 54..55.
+        int b1 = bb.get(36) & 0xff;
+        int b2 = bb.get(37) & 0xff;
+        int r2Analog = bb.get(54) & 0xff;
+        int l2Analog = bb.get(55) & 0xff;
 
         // Cemuhook DSU -> Switch bitmask (matches frontend_android.c / TouchOverlay.java):
         // SW_A=0, SW_B=1, SW_X=2, SW_Y=3, SW_LS=4, SW_RS=5, SW_L=6, SW_R=7,
@@ -117,10 +119,10 @@ public final class DsuMotionClient {
 
         // Cemuhook sticks: 0..255 (128 center; Y=255 is UP, Y=0 is DOWN).
         // nativeTouchStick expects Android Y convention (up = -1, down = +1).
-        float lx = ((bb.get(36) & 0xff) - 128) / 127.0f;
-        float ly = (128 - (bb.get(37) & 0xff)) / 127.0f;
-        float rx = ((bb.get(38) & 0xff) - 128) / 127.0f;
-        float ry = (128 - (bb.get(39) & 0xff)) / 127.0f;
+        float lx = ((bb.get(40) & 0xff) - 128) / 127.0f;
+        float ly = (128 - (bb.get(41) & 0xff)) / 127.0f;
+        float rx = ((bb.get(42) & 0xff) - 128) / 127.0f;
+        float ry = (128 - (bb.get(43) & 0xff)) / 127.0f;
         boolean nonZero = Math.abs(lx) > 0.04f || Math.abs(ly) > 0.04f || Math.abs(rx) > 0.04f || Math.abs(ry) > 0.04f;
         if (nonZero || lastSticksNonZero) {
             try {

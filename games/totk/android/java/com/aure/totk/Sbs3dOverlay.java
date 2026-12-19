@@ -301,7 +301,11 @@ final class Sbs3dOverlay {
                 refreshXr.run();
             });
             xrBtn.setOnClickListener(v -> {
-                xrBridge.setEnabled(!xrBridge.isEnabled());
+                if (xrBridge.isEnabled() && !xrBridge.isAttached()) {
+                    xrBridge.refresh();
+                } else {
+                    xrBridge.setEnabled(!xrBridge.isEnabled());
+                }
                 refreshXr.run();
             });
             refreshXr.run();
