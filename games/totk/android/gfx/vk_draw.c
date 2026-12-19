@@ -17,6 +17,7 @@
 #include "framegen_passes.h"
 #include "vk_canvas.h"
 #include "vk_ui_aspect.h"
+#include "vk_sbs3d.h"
 #include "nvn_hmap.h"
 #include "nvn_dirty.h"
 #include "totk_lifelog.h"
@@ -918,6 +919,18 @@ static uint32_t g_fr[16], g_prev[16]; static int g_fr_n, g_prev_n; static uint64
    that may have opened the pass with the preceding viewport still bound. */
 static uint32_t g_overlay_scene_w, g_overlay_scene_h;
 static int g_overlay_enabled, g_overlay_scene_dirty;
+static void sbs3d_note_scene_draw(void) {
+    if (!vk_sbs3d_active() || !R.dtex || R.ncolor < 2 || !S.has_vp || S.vp[0][0] != 0 || S.vp[0][1] != 0) return;
+    float vw = fabsf(S.vp[0][2]), vh = fabsf(S.vp[0][3]);
+    if (!isfinite(vw) || !isfinite(vh)) return;
+    uint32_t sw = (uint32_t)(fminf(R.w, vw) + .5f), sh = (uint32_t)(fminf(R.h, vh) + .5f);
+    if (sw < 640 || sh < 360 || sw <= sh) return;
+    int64_t err = (int64_t)sw * 9 - (int64_t)sh * 16;
+    if (err >= -375 && err <= 375) {
+        vk_sbs3d_note_depth(vk_tex_image(R.dtex), R.dfmt, vk_tex_width(R.dtex, R.dlevel),
+                            vk_tex_height(R.dtex, R.dlevel), R.dlevel, R.dlayer, vk_tex_aspect(R.dtex));
+    }
+}
 static void overlay_scene_draw(void) {
     if (!g_overlay_enabled || !g_overlay_scene_dirty) return;
     g_overlay_scene_dirty = 0;
@@ -5364,6 +5377,11 @@ static int canvas_draw_prepare(vk_shader *const sh[6], vk_canvas_image *transfer
            upscale at the first UI draw is cheaper than rerunning post at 2.25x. */
         vk_canvas_image identity=vk_tex_canvas_identity(target,target_level,target_layer);
         int first_ui = sh[0]->canvas_ui == 2 && vk_canvas_first_ui(&identity,sh[0]->key);
+        if (first_ui && vk_sbs3d_active()) {
+            vk_end_rendering_at(VK_PASS_END_COPY, 0);
+            vk_sbs3d_capture_pre_ui(vk_cb(), vk_tex_image(target), vk_tex_format(target),
+                vk_tex_width(target, target_level), vk_tex_height(target, target_level), target_level, target_layer);
+        }
         int snapshot = first_ui && vk_fg_extract_active && !FGX.ui_seen;
         if (snapshot) fg_extract_boundary(target,target_level,target_layer);
         if (first_ui && vk_native_ui_enabled() && !S.rt.depth) vk_tex_native_ui_begin(target);
@@ -5991,6 +6009,7 @@ static void draw_inner(const p_draw *dw, const p_draw_idx *di) {
         vk_gpuprof_pipeline_count(prim, count, inst, di != NULL);
     if (g_record_draw) { vk_record_draw_commit(); g_record_draw = NULL; }
     overlay_scene_draw();
+    sbs3d_note_scene_draw();
 
     if (vk_canvas_on) {
         if (canvas_transfer) vk_canvas_transfer(&transfer_source,&transfer_window,1);
@@ -10193,6 +10212,12 @@ static void present_window(const tex_t *t, double period, const int crop[4]) {
             output=(vk_present_extent){guest_fit.w,guest_fit.h};
 #endif
     }
+    int sbs_on = vk_sbs3d_active();
+    int sbs_full = sbs_on && vk_sbs3d_is_full(pw, ph);
+    if (sbs_on && pw && ph) {
+        /* Keep full display resolution (including 3840x1080 Full-SBS on XREAL) when SBS 3D is active. */
+        output = (vk_present_extent){pw, ph};
+    }
     uint32_t ow = output.w, oh = output.h;
     if (vk_fg_interpolating()) {
         static uint32_t last_w, last_h;
@@ -10203,7 +10228,11 @@ static void present_window(const tex_t *t, double period, const int crop[4]) {
         }
     }
     int32_t dw, dh, dx, dy;
-    if (g_pres_guest_output) {
+    if (sbs_full) {
+        /* Full-SBS: target 32:9 (3840x1080 -> 1920x1080 per eye edge-to-edge). */
+        vk_present_rect fit = vk_present_fit_shown(w, h, 32.0f / 9.0f, ow, oh);
+        dw = (int32_t)fit.w; dh = (int32_t)fit.h; dx = fit.x; dy = fit.y;
+    } else if (g_pres_guest_output && !sbs_on) {
         dw=(int32_t)guest_fit.w; dh=(int32_t)guest_fit.h; dx=dy=0;
         if (ow==pw && oh==ph) {
             vk_present_rect shown=vk_present_guest_display(guest_fit,pw,ph);
@@ -10249,6 +10278,27 @@ static void present_window(const tex_t *t, double period, const int crop[4]) {
         }
         vk_native_gpu_end(post_cb,scope);
     }
+    if (sbs_on && dw > 0 && dh > 0) {
+        int raw_format = (f == VK_FORMAT_B8G8R8A8_UNORM || f == VK_FORMAT_B8G8R8A8_SRGB) ? 0x9a : 0x25;
+        view_t view = {.set_levels = 1, .nlevels = 1, .set_layers = 1, .nlayers = 1, .set_target = 1, .target = 1,
+            .set_swizzle = 1, .swz = {2,3,4,5}, .set_format = 1, .format = raw_format};
+        int input_is_srgb = post_result != NULL && srgb;
+        VkImageView sbs_src = post_result ? post_result->view : vk_tex_view(x, t, &view, 0);
+        uint32_t src_w = post_result ? post_result->w : vk_tex_width(x, 0);
+        uint32_t src_h = post_result ? post_result->h : vk_tex_height(x, 0);
+        if (sbs_src) {
+            if (vk_lag_uniform_private()) vk_ub_touch((uint64_t)(uintptr_t)t->mem, t->L.size); else vk_ub_flush();
+            vk_end_rendering_at(VK_PASS_END_PRESENT, 3);
+            VkCommandBuffer sbs_cb = vk_cb();
+            vk_barrier_all(sbs_cb);
+            if (vk_sbs3d_run(sbs_cb, (unsigned)i, sbs_src, src_w, src_h, cx, cy, w, h,
+                             (uint32_t)dw, (uint32_t)dh, srgb, input_is_srgb, &post)) {
+                post_result = &post; cx = cy = 0; w = post.w; h = post.h;
+                g_bound_pipe = VK_NULL_HANDLE; g_dyn_dirty = 1; memset(g_bound_set[0], 0, sizeof g_bound_set[0]);
+            }
+        }
+    }
+    if (sbs_on) vk_sbs3d_begin_frame();
 #ifdef __ANDROID__
     if (pres_ahb_draw(i, t, x, srgb, ow, oh, cx, cy, w, h, dx, dy, dw, dh, post_result, rotation, ubwc,VK_NULL_HANDLE)) { b->zero = 1; goto enqueue; }
 #endif

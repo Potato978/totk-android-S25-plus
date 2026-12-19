@@ -21,6 +21,7 @@
 #endif
 #include <malloc.h>
 #include "vk_int.h"
+#include "vk_sbs3d.h"
 #include "vk_record.h"
 #include "vk_framegen.h"
 #include "vk_framegen_qcom.h"
@@ -968,6 +969,7 @@ static void vk_init_once(void) {
     vk_pcache_start(pcache_path(), pc_size);
     vk_fmt_set_depth(depth_choice(VK_FORMAT_X8_D24_UNORM_PACK32, VK_FORMAT_D32_SFLOAT), depth_choice(VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D32_SFLOAT_S8_UINT));
     vk_post_init();   /* optional internal pipelines are ready before game recording starts */
+    vk_sbs3d_init();
     if (lag_wait_on()) {
         nvn_dirty_lag_enable();
         pthread_t guard; if (pthread_create(&guard, NULL, gpu_guard_thread, NULL)) DIE("lag GPU-fence thread");

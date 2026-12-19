@@ -1,0 +1,480 @@
+package com.aure.totk;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.util.Log;
+import android.view.Display;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowManager;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.SeekBar;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import com.aure.totk.setup.StorageLocation;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+/**
+ * Live in-game Stereoscopic Side-by-Side (SBS) 3D overlay & settings dialog for XR glasses
+ * (XREAL Air 2 / XREAL One). Toggles Half-SBS / Full-SBS (3840x1080) / Auto-SBS and adjusts
+ * Depth (Separation) & Convergence live without restarting the game.
+ */
+final class Sbs3dOverlay {
+    static final int MODE_OFF  = 0;
+    static final int MODE_HALF = 1;
+    static final int MODE_FULL = 2;
+    static final int MODE_AUTO = 3;
+
+    private static final String PREFS = "totk_sbs3d_prefs";
+    private static final String[] MODE_LABELS = {"Off", "Half-SBS", "Full-SBS", "Auto"};
+    private static final String[] MODE_ENV    = {"", "half", "full", "auto"};
+
+    private final Activity activity;
+    private final float dp;
+    private TextView pillButton;
+    private AlertDialog dialog;
+
+    private int mode = MODE_OFF;
+    private int lastActiveMode = MODE_HALF;
+    private float depthPct = 40f;
+    private float convPct = 35f;
+
+    Sbs3dOverlay(Activity activity) {
+        this.activity = activity;
+        this.dp = activity.getResources().getDisplayMetrics().density;
+        loadInitialState();
+        attachPillButton();
+        applyLive(false);
+    }
+
+    private int px(float v) { return Math.round(v * dp); }
+
+    private void loadInitialState() {
+        // 1. Read live native state (already initialized from totk.env on startup)
+        float[] nativeVals = new float[]{0f, 40f, 35f};
+        try {
+            TotkActivity.nativeGetSbs3d(nativeVals);
+            mode = Math.max(MODE_OFF, Math.min(MODE_AUTO, Math.round(nativeVals[0])));
+            depthPct = clamp(nativeVals[1], 0f, 100f);
+            convPct = clamp(nativeVals[2], 0f, 100f);
+        } catch (Throwable ignored) {}
+
+        if (mode != MODE_OFF) lastActiveMode = mode;
+        // 2. Only fall back to SharedPreferences if gameDir/totk.env is unavailable
+        SharedPreferences sp = activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        if (sp.contains("lastActiveMode")) {
+            int savedLast = sp.getInt("lastActiveMode", MODE_HALF);
+            if (savedLast >= MODE_HALF && savedLast <= MODE_AUTO) lastActiveMode = savedLast;
+        }
+        File gameDir = StorageLocation.gameDir(activity);
+        if ((gameDir == null || !new File(gameDir, "totk.env").isFile()) && mode == MODE_OFF && sp.contains("mode")) {
+            mode = Math.max(MODE_OFF, Math.min(MODE_AUTO, sp.getInt("mode", MODE_OFF)));
+            depthPct = clamp(sp.getFloat("depth", 40f), 0f, 100f);
+            convPct = clamp(sp.getFloat("conv", 35f), 0f, 100f);
+            if (mode != MODE_OFF) lastActiveMode = mode;
+        }
+    }
+
+    private void attachPillButton() {
+        View decor = activity.getWindow() != null ? activity.getWindow().getDecorView() : null;
+        if (!(decor instanceof ViewGroup)) return;
+
+        pillButton = new TextView(activity);
+        pillButton.setText("3D");
+        pillButton.setTextSize(12f);
+        pillButton.setTypeface(Typeface.DEFAULT_BOLD);
+        pillButton.setGravity(Gravity.CENTER);
+        pillButton.setPadding(px(10), px(4), px(10), px(4));
+        pillButton.setFocusable(false);
+        pillButton.setFocusableInTouchMode(false);
+        pillButton.setOnClickListener(v -> showDialog());
+        pillButton.setOnLongClickListener(v -> {
+            mode = (mode == MODE_OFF) ? lastActiveMode : MODE_OFF;
+            applyLive(true);
+            Toast.makeText(activity, "3D Mode: " + MODE_LABELS[mode], Toast.LENGTH_SHORT).show();
+            return true;
+        });
+        updatePillStyle();
+
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.gravity = Gravity.TOP | Gravity.END;
+        lp.topMargin = px(10);
+        lp.rightMargin = px(72);
+        ((ViewGroup) decor).addView(pillButton, lp);
+    }
+
+    private void updatePillStyle() {
+        if (pillButton == null) return;
+        boolean on = mode != MODE_OFF;
+        pillButton.setText(on ? (mode == MODE_FULL ? "3D FULL" : (mode == MODE_AUTO ? "3D AUTO" : "3D SBS")) : "3D");
+        pillButton.setTextColor(on ? Color.WHITE : 0xCCFFFFFF);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(px(12));
+        bg.setColor(on ? 0xCC00838F : 0x66141B24);
+        bg.setStroke(px(1), on ? 0xFF26C6DA : 0x55FFFFFF);
+        pillButton.setBackground(bg);
+        pillButton.setAlpha(on ? 0.85f : 0.45f);
+    }
+
+    void toggleDialog() {
+        if (dialog != null && dialog.isShowing()) {
+            dialog.dismiss();
+        } else {
+            showDialog();
+        }
+    }
+
+    void onDisplayChanged() {
+        applyDisplayMode();
+    }
+
+    void showDialog() {
+        if (activity.isFinishing() || activity.isDestroyed()) return;
+        if (dialog != null && dialog.isShowing()) return;
+
+        LinearLayout root = new LinearLayout(activity);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(px(18), px(16), px(18), px(12));
+        root.setBackgroundColor(0xFF10161E);
+
+        TextView title = new TextView(activity);
+        title.setText("Stereoscopic 3D (SBS) — XR Glasses");
+        title.setTextColor(0xFFE8F4FA);
+        title.setTextSize(17f);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        root.addView(title);
+
+        TextView dispStatus = new TextView(activity);
+        dispStatus.setText(describeDisplay());
+        dispStatus.setTextColor(0xFF81D4FA);
+        dispStatus.setTextSize(12f);
+        dispStatus.setPadding(0, px(4), 0, px(12));
+        root.addView(dispStatus);
+
+        // Mode row (Off / Half-SBS / Full-SBS / Auto)
+        TextView modeHdr = new TextView(activity);
+        modeHdr.setText("3D Mode (L3 + R3 shortcut)");
+        modeHdr.setTextColor(0xFFB0BEC5);
+        modeHdr.setTextSize(12f);
+        modeHdr.setPadding(0, 0, 0, px(6));
+        root.addView(modeHdr);
+
+        LinearLayout modeRow = new LinearLayout(activity);
+        modeRow.setOrientation(LinearLayout.HORIZONTAL);
+        TextView[] modeBtns = new TextView[MODE_LABELS.length];
+
+        Runnable refreshModes = () -> {
+            for (int i = 0; i < modeBtns.length; i++) {
+                boolean sel = (i == mode);
+                modeBtns[i].setTextColor(sel ? Color.WHITE : 0xFFB0BEC5);
+                GradientDrawable bg = new GradientDrawable();
+                bg.setCornerRadius(px(8));
+                bg.setColor(sel ? 0xFF00838F : 0xFF1B2430);
+                bg.setStroke(px(1), sel ? 0xFF4DD0E1 : 0xFF2E3B4E);
+                modeBtns[i].setBackground(bg);
+            }
+            dispStatus.setText(describeDisplay());
+        };
+
+        for (int i = 0; i < MODE_LABELS.length; i++) {
+            final int idx = i;
+            TextView btn = new TextView(activity);
+            btn.setText(MODE_LABELS[i]);
+            btn.setTextSize(13f);
+            btn.setTypeface(Typeface.DEFAULT_BOLD);
+            btn.setGravity(Gravity.CENTER);
+            btn.setPadding(px(6), px(10), px(6), px(10));
+            btn.setFocusable(true);
+            btn.setClickable(true);
+            btn.setOnClickListener(v -> {
+                mode = idx;
+                if (mode != MODE_OFF) lastActiveMode = mode;
+                refreshModes.run();
+                applyLive(true);
+            });
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) blp.leftMargin = px(6);
+            modeRow.addView(btn, blp);
+            modeBtns[i] = btn;
+        }
+        root.addView(modeRow);
+
+        // Depth / Separation slider
+        final TextView depthVal = new TextView(activity);
+        final SeekBar depthBar = buildSliderRow(root, "3D Depth / Separation", depthVal, Math.round(depthPct), val -> {
+            depthPct = val;
+            depthVal.setText(val + "%");
+            applyLive(true);
+        });
+
+        // Convergence slider
+        final TextView convVal = new TextView(activity);
+        final SeekBar convBar = buildSliderRow(root, "Convergence (Focal Plane)", convVal, Math.round(convPct), val -> {
+            convPct = val;
+            convVal.setText(val + "%");
+            applyLive(true);
+        });
+
+        TextView note = new TextView(activity);
+        note.setText("Tip: Long-press the 3D pill to quick-toggle On/Off, or press L3+R3 on controller. Half-SBS works on any 16:9 screen; Full-SBS uses 3840x1080 on XREAL 3D mode. 2D HUD stays un-warped.");
+        note.setTextColor(0xFF78909C);
+        note.setTextSize(11f);
+        note.setPadding(0, px(12), 0, px(10));
+        root.addView(note);
+
+        // Bottom actions: Reset Defaults + Close
+        LinearLayout actions = new LinearLayout(activity);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        actions.setGravity(Gravity.END);
+
+        TextView resetBtn = makeActionBtn("Reset Sliders", 0xFF263238, 0xFFCFD8DC);
+        resetBtn.setOnClickListener(v -> {
+            depthPct = 40f;
+            convPct = 35f;
+            depthBar.setProgress(40);
+            convBar.setProgress(35);
+            depthVal.setText("40%");
+            convVal.setText("35%");
+            applyLive(true);
+        });
+        actions.addView(resetBtn);
+
+        TextView closeBtn = makeActionBtn("Done", 0xFF00838F, Color.WHITE);
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        clp.leftMargin = px(10);
+        closeBtn.setOnClickListener(v -> {
+            if (dialog != null) dialog.dismiss();
+        });
+        actions.addView(closeBtn, clp);
+        root.addView(actions);
+
+        refreshModes.run();
+
+        ScrollView scroll = new ScrollView(activity);
+        scroll.addView(root);
+
+        AlertDialog.Builder b = new AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_NoActionBar);
+        b.setView(scroll);
+        dialog = b.create();
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setDimAmount(0.25f);
+            dialog.getWindow().setBackgroundDrawableResource(android.R.color.transparent);
+        }
+        dialog.show();
+    }
+
+    private interface IntConsumer { void accept(int value); }
+
+    private SeekBar buildSliderRow(LinearLayout parent, String label, TextView valView, int initial, IntConsumer onChange) {
+        LinearLayout hdr = new LinearLayout(activity);
+        hdr.setOrientation(LinearLayout.HORIZONTAL);
+        hdr.setPadding(0, px(14), 0, px(4));
+
+        TextView lbl = new TextView(activity);
+        lbl.setText(label);
+        lbl.setTextColor(0xFFCFD8DC);
+        lbl.setTextSize(13f);
+        hdr.addView(lbl, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        valView.setText(initial + "%");
+        valView.setTextColor(0xFF4DD0E1);
+        valView.setTextSize(13f);
+        valView.setTypeface(Typeface.DEFAULT_BOLD);
+        hdr.addView(valView);
+        parent.addView(hdr);
+
+        LinearLayout ctrl = new LinearLayout(activity);
+        ctrl.setOrientation(LinearLayout.HORIZONTAL);
+        ctrl.setGravity(Gravity.CENTER_VERTICAL);
+
+        SeekBar bar = new SeekBar(activity);
+        bar.setMax(100);
+        bar.setProgress(initial);
+
+        TextView minus = makeStepBtn("-");
+        minus.setOnClickListener(v -> {
+            int next = Math.max(0, bar.getProgress() - 5);
+            bar.setProgress(next);
+            onChange.accept(next);
+        });
+        TextView plus = makeStepBtn("+");
+        plus.setOnClickListener(v -> {
+            int next = Math.min(100, bar.getProgress() + 5);
+            bar.setProgress(next);
+            onChange.accept(next);
+        });
+
+        bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                if (fromUser) onChange.accept(progress);
+            }
+            @Override public void onStartTrackingTouch(SeekBar seekBar) {}
+            @Override public void onStopTrackingTouch(SeekBar seekBar) {}
+        });
+
+        ctrl.addView(minus);
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        blp.leftMargin = px(6);
+        blp.rightMargin = px(6);
+        ctrl.addView(bar, blp);
+        ctrl.addView(plus);
+        parent.addView(ctrl);
+        return bar;
+    }
+
+    private TextView makeStepBtn(String txt) {
+        TextView b = new TextView(activity);
+        b.setText(txt);
+        b.setTextColor(Color.WHITE);
+        b.setTextSize(15f);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setGravity(Gravity.CENTER);
+        b.setWidth(px(34));
+        b.setHeight(px(32));
+        b.setFocusable(true);
+        b.setClickable(true);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(px(6));
+        bg.setColor(0xFF1E2936);
+        bg.setStroke(px(1), 0xFF37474F);
+        b.setBackground(bg);
+        return b;
+    }
+
+    private TextView makeActionBtn(String txt, int fillColor, int textColor) {
+        TextView b = new TextView(activity);
+        b.setText(txt);
+        b.setTextColor(textColor);
+        b.setTextSize(13f);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setGravity(Gravity.CENTER);
+        b.setPadding(px(14), px(9), px(14), px(9));
+        b.setFocusable(true);
+        b.setClickable(true);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(px(8));
+        bg.setColor(fillColor);
+        b.setBackground(bg);
+        return b;
+    }
+
+    private String describeDisplay() {
+        Display d = activity.getWindow() != null ? activity.getWindow().getDecorView().getDisplay() : null;
+        if (d == null) return "Display: Active";
+        Display.Mode cur = d.getMode();
+        int w = cur != null ? cur.getPhysicalWidth() : 0;
+        int h = cur != null ? cur.getPhysicalHeight() : 0;
+        boolean has3840 = findFullSbsMode(d) != null;
+        boolean isWide = h > 0 && w >= h * 3;
+        if (isWide) return "Display: " + w + "x" + h + " (32:9 Full-SBS Ready)";
+        if (has3840) return "Display: " + w + "x" + h + " (3840x1080 Full-SBS Mode Available)";
+        return "Display: " + w + "x" + h + " (Half-SBS Compatible)";
+    }
+
+    private static Display.Mode findFullSbsMode(Display display) {
+        if (display == null) return null;
+        Display.Mode best = null;
+        for (Display.Mode m : display.getSupportedModes()) {
+            int w = m.getPhysicalWidth(), h = m.getPhysicalHeight();
+            if (w >= 3800 && h >= 1000 && w >= h * 3) {
+                if (best == null || m.getRefreshRate() > best.getRefreshRate()) best = m;
+            }
+        }
+        return best;
+    }
+
+    private void applyDisplayMode() {
+        if (activity.getWindow() == null) return;
+        Display d = activity.getWindow().getDecorView().getDisplay();
+        if (d == null) return;
+        int wantId = 0;
+        if (mode == MODE_FULL || mode == MODE_AUTO) {
+            Display.Mode fullMode = findFullSbsMode(d);
+            if (fullMode != null) wantId = fullMode.getModeId();
+        }
+        WindowManager.LayoutParams lp = activity.getWindow().getAttributes();
+        if (lp.preferredDisplayModeId != wantId) {
+            lp.preferredDisplayModeId = wantId;
+            activity.getWindow().setAttributes(lp);
+            Log.i("TotkSbs3d", "Requested preferredDisplayModeId=" + wantId);
+        }
+    }
+
+    private void applyLive(boolean save) {
+        try {
+            TotkActivity.nativeSetSbs3d(mode, depthPct, convPct);
+        } catch (Throwable t) {
+            Log.w("TotkSbs3d", "nativeSetSbs3d failed", t);
+        }
+        updatePillStyle();
+        applyDisplayMode();
+        if (save) persistSettings();
+    }
+
+    private void persistSettings() {
+        SharedPreferences sp = activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        sp.edit().putInt("mode", mode).putInt("lastActiveMode", lastActiveMode).putFloat("depth", depthPct).putFloat("conv", convPct).apply();
+
+        // Also persist to <gameDir>/totk.env so settings survive across sessions and match S25Tweaks
+        try {
+            File gameDir = StorageLocation.gameDir(activity);
+            if (gameDir == null) return;
+            File envFile = new File(gameDir, "totk.env");
+            Map<String, String> map = new LinkedHashMap<>();
+            if (envFile.isFile()) {
+                for (String raw : Files.readAllLines(envFile.toPath(), StandardCharsets.UTF_8)) {
+                    String line = raw.trim();
+                    if (line.isEmpty() || line.startsWith("#")) continue;
+                    int eq = line.indexOf('=');
+                    if (eq <= 0) continue;
+                    map.put(line.substring(0, eq).trim(), line.substring(eq + 1).trim());
+                }
+            }
+            if (mode == MODE_OFF) map.remove("TOTK_SBS3D");
+            else map.put("TOTK_SBS3D", MODE_ENV[mode]);
+            map.put("TOTK_SBS3D_DEPTH", String.valueOf(Math.round(depthPct)));
+            map.put("TOTK_SBS3D_CONVERGENCE", String.valueOf(Math.round(convPct)));
+
+            StringBuilder sb = new StringBuilder();
+            for (Map.Entry<String, String> e : map.entrySet()) {
+                sb.append(e.getKey()).append('=').append(e.getValue()).append('\n');
+            }
+            File tmp = new File(gameDir, "totk.env.tmp");
+            try (FileOutputStream out = new FileOutputStream(tmp)) {
+                out.write(sb.toString().getBytes(StandardCharsets.UTF_8));
+                out.getFD().sync();
+            }
+            if (!tmp.renameTo(envFile)) {
+                try (FileOutputStream out = new FileOutputStream(envFile)) {
+                    out.write(sb.toString().getBytes(StandardCharsets.UTF_8));
+                    out.getFD().sync();
+                }
+                tmp.delete();
+            }
+        } catch (Throwable t) {
+            Log.w("TotkSbs3d", "Failed to persist SBS 3D settings to totk.env", t);
+        }
+    }
+
+    private static float clamp(float v, float lo, float hi) {
+        if (!Float.isFinite(v)) return lo;
+        return Math.max(lo, Math.min(hi, v));
+    }
+}

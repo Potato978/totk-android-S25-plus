@@ -67,6 +67,18 @@ final class S25Tweaks {
                 "Automatically pauses the game and flushes saves when a phone call rings in DeX, then restores focus after",
                 new String[]{"On (Default)", "Off"},
                 new String[]{"", "0"}));
+        entries.add(new Entry("TOTK_SBS3D", "3D Mode (SBS) — XR Glasses",
+                "Single-pass depth-buffer 3D for XREAL Air 2 / One (also toggleable live in-game via 3D button or L3+R3)",
+                new String[]{"Off (Default)", "Half-SBS (16:9)", "Full-SBS (3840x1080)", "Auto (Full on 32:9, else Half)"},
+                new String[]{"", "half", "full", "auto"}));
+        entries.add(new Entry("TOTK_SBS3D_DEPTH", "3D Depth / Separation",
+                "Default stereo strength (fine-tune live with the in-game slider)",
+                new String[]{"40% (Default)", "20% (Subtle)", "60% (Strong)", "80% (Deep)", "100% (Max)"},
+                new String[]{"", "20", "60", "80", "100"}));
+        entries.add(new Entry("TOTK_SBS3D_CONVERGENCE", "3D Convergence (Focal Plane)",
+                "Default zero-parallax focal plane (fine-tune live with the in-game slider)",
+                new String[]{"35% (Default)", "20% (Pop-Out)", "50% (Balanced)", "70% (Recessed)"},
+                new String[]{"", "20", "50", "70"}));
         entries.add(new Entry("TOTK_ASPECT", "Screen Aspect Ratio",
                 "Fill the Galaxy S25+ display without side black bars",
                 new String[]{"16:9 (Default)", "19.5:9 (S25+ Fullscreen)", "21:9 (Ultrawide)"},

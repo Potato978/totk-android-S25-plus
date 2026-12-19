@@ -456,6 +456,7 @@ jobs:
           if [ "$S25_OPT" = "true" ]; then
             EXTRA_ARGS+=(--s25-opt)
           fi
+          python3 games/totk/android/gfx/gen_sbs3d_spv.py --ndk "$ANDROID_NDK_HOME"
           python3 games/totk/android/build_release.py \
             --ndk "$ANDROID_NDK_HOME" \
             --android-sdk "$ANDROID_HOME" \

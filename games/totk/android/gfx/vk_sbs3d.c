@@ -1,0 +1,496 @@
+/* Single-pass Depth-Buffer Reprojection Stereoscopic Side-by-Side (SBS) 3D.
+ * Captures pre-UI 3D color + main 3D depth buffer at the exact UI boundary (vk_canvas_first_ui),
+ * warps only 3D geometry into Left/Right eye halves with background-biased hole-filling,
+ * and composites the 2D HUD cleanly at zero parallax onto both eyes. */
+#include "vk_sbs3d.h"
+#include "vk_present_slots.h"
+#include "vk_sbs3d_spv.h"
+#include <math.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum { SBS_SLOTS = VK_PRESENT_SLOT_CAPACITY };
+
+typedef struct {
+    VkImage image;
+    VkImageView raw, display;
+    vk_alloc memory;
+    uint32_t w, h;
+    VkFormat format;
+    int is_depth;
+} sbs_image;
+
+typedef struct {
+    float uv_rect[4];
+    float sep;
+    float conv;
+    float has_depth;
+    float has_hud;
+} sbs_push;
+
+static struct {
+    _Atomic int mode;
+    _Atomic uint32_t depth_bits; /* float 0..100 stored as u32 bits */
+    _Atomic uint32_t conv_bits;  /* float 0..100 stored as u32 bits */
+
+    int ready, failed;
+    VkSampler linear_sampler, nearest_sampler;
+    VkDescriptorSetLayout dsl;
+    VkPipelineLayout layout;
+    VkPipeline pipeline_unorm, pipeline_srgb;
+
+    sbs_image scene3d;
+    sbs_image depth_copy;
+    sbs_image out_slot[SBS_SLOTS];
+
+    /* Per-frame candidate main 3D depth buffer (reset each frame, owned by recording thread) */
+    VkImage cand_depth_img;
+    VkFormat cand_depth_fmt;
+    uint32_t cand_depth_w, cand_depth_h;
+    unsigned cand_depth_level, cand_depth_layer;
+    VkImageAspectFlags cand_depth_aspect;
+
+    int captured_hud;
+    int captured_depth;
+} S3D;
+
+static uint32_t f2u(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
+static float u2f(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
+static float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+static void sbs_image_free(sbs_image *im) {
+    if (im->display && im->display != im->raw) vkDestroyImageView(V.dev, im->display, NULL);
+    if (im->raw) vkDestroyImageView(V.dev, im->raw, NULL);
+    if (im->image) vkDestroyImage(V.dev, im->image, NULL);
+    vk_mem_free(&im->memory);
+    memset(im, 0, sizeof *im);
+}
+
+static int sbs_image_make(sbs_image *im, uint32_t w, uint32_t h, VkFormat format, int is_depth, int color_attach) {
+    if (!w || !h || w > V.props.limits.maxImageDimension2D || h > V.props.limits.maxImageDimension2D) return 0;
+    if (im->image && im->w == w && im->h == h && im->format == format && im->is_depth == is_depth) return 1;
+    sbs_image_free(im);
+
+    VkFormat raw = (!is_depth && format == VK_FORMAT_R8G8B8A8_SRGB) ? VK_FORMAT_R8G8B8A8_UNORM : format;
+    VkFormat formats[2] = {raw, format};
+    VkImageFormatListCreateInfo list = {
+        VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+        .viewFormatCount = 2,
+        .pViewFormats = formats
+    };
+    VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (!is_depth) usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    if (color_attach) usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+
+    VkImageCreateInfo ci = {
+        VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        raw != format ? &list : NULL,
+        .flags = raw != format ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = format,
+        .extent = {w, h, 1},
+        .mipLevels = 1,
+        .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = usage
+    };
+    if (vkCreateImage(V.dev, &ci, NULL, &im->image) != VK_SUCCESS) {
+        memset(im, 0, sizeof *im);
+        return 0;
+    }
+    VkMemoryRequirements req;
+    vkGetImageMemoryRequirements(V.dev, im->image, &req);
+    if (!vk_mem_alloc(&req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &im->memory)) {
+        vkDestroyImage(V.dev, im->image, NULL);
+        memset(im, 0, sizeof *im);
+        return 0;
+    }
+    VKCHECK(vkBindImageMemory(V.dev, im->image, im->memory.mem, im->memory.off));
+    VkImageAspectFlags aspect = is_depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+    VkImageViewCreateInfo vi = {
+        VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .image = im->image,
+        .viewType = VK_IMAGE_VIEW_TYPE_2D,
+        .format = raw,
+        .subresourceRange = {aspect, 0, 1, 0, 1}
+    };
+    if (vkCreateImageView(V.dev, &vi, NULL, &im->raw) != VK_SUCCESS) {
+        sbs_image_free(im);
+        return 0;
+    }
+    im->display = im->raw;
+    if (raw != format) {
+        vi.format = format;
+        if (vkCreateImageView(V.dev, &vi, NULL, &im->display) != VK_SUCCESS) {
+            im->display = im->raw;
+            sbs_image_free(im);
+            return 0;
+        }
+    }
+    im->w = w; im->h = h; im->format = format; im->is_depth = is_depth;
+    return 1;
+}
+
+static void sbs_transition(VkCommandBuffer cb, VkImage image, VkImageAspectFlags aspect,
+                           VkImageLayout old_l, VkImageLayout new_l,
+                           VkPipelineStageFlags2 src_s, VkAccessFlags2 src_a,
+                           VkPipelineStageFlags2 dst_s, VkAccessFlags2 dst_a) {
+    VkImageMemoryBarrier2 b = {
+        VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+        .srcStageMask = src_s, .srcAccessMask = src_a,
+        .dstStageMask = dst_s, .dstAccessMask = dst_a,
+        .oldLayout = old_l, .newLayout = new_l,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = image,
+        .subresourceRange = {aspect, 0, 1, 0, 1}
+    };
+    VkDependencyInfo d = {
+        VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .imageMemoryBarrierCount = 1,
+        .pImageMemoryBarriers = &b
+    };
+    vkCmdPipelineBarrier2(cb, &d);
+}
+
+static int sbs_ensure_ready(void) {
+    if (S3D.ready) return 1;
+    if (S3D.failed || !V.dev) return 0;
+
+    VkSamplerCreateInfo lsi = {
+        VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        .magFilter = VK_FILTER_LINEAR, .minFilter = VK_FILTER_LINEAR,
+        .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+        .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
+    };
+    VkSamplerCreateInfo nsi = lsi;
+    nsi.magFilter = VK_FILTER_NEAREST;
+    nsi.minFilter = VK_FILTER_NEAREST;
+    if (vkCreateSampler(V.dev, &lsi, NULL, &S3D.linear_sampler) != VK_SUCCESS ||
+        vkCreateSampler(V.dev, &nsi, NULL, &S3D.nearest_sampler) != VK_SUCCESS) {
+        S3D.failed = 1;
+        return 0;
+    }
+
+    VkDescriptorSetLayoutBinding bindings[3] = {
+        {.binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT, .pImmutableSamplers = &S3D.linear_sampler},
+        {.binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT, .pImmutableSamplers = &S3D.linear_sampler},
+        {.binding = 2, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT, .pImmutableSamplers = &S3D.nearest_sampler}
+    };
+    VkDescriptorSetLayoutCreateInfo dsl_ci = {
+        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .bindingCount = 3, .pBindings = bindings
+    };
+    VkPushConstantRange pcr = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(sbs_push)};
+    if (vkCreateDescriptorSetLayout(V.dev, &dsl_ci, NULL, &S3D.dsl) != VK_SUCCESS) {
+        S3D.failed = 1; return 0;
+    }
+    VkPipelineLayoutCreateInfo pl_ci = {
+        VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount = 1, .pSetLayouts = &S3D.dsl,
+        .pushConstantRangeCount = 1, .pPushConstantRanges = &pcr
+    };
+    if (vkCreatePipelineLayout(V.dev, &pl_ci, NULL, &S3D.layout) != VK_SUCCESS) {
+        S3D.failed = 1; return 0;
+    }
+
+    VkShaderModule vert = VK_NULL_HANDLE, frag = VK_NULL_HANDLE;
+    VkShaderModuleCreateInfo vmi = {
+        VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize = sizeof vk_sbs3d_vert_spv, .pCode = vk_sbs3d_vert_spv
+    };
+    VkShaderModuleCreateInfo fmi = {
+        VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize = sizeof vk_sbs3d_frag_spv, .pCode = vk_sbs3d_frag_spv
+    };
+    if (vkCreateShaderModule(V.dev, &vmi, NULL, &vert) != VK_SUCCESS ||
+        vkCreateShaderModule(V.dev, &fmi, NULL, &frag) != VK_SUCCESS) {
+        if (vert) vkDestroyShaderModule(V.dev, vert, NULL);
+        if (frag) vkDestroyShaderModule(V.dev, frag, NULL);
+        S3D.failed = 1; return 0;
+    }
+
+    VkFormat out_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+    VkPipelineVertexInputStateCreateInfo vi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+        .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+    VkPipelineViewportStateCreateInfo vp = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+        .viewportCount = 1, .scissorCount = 1};
+    VkPipelineRasterizationStateCreateInfo rs = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+        .polygonMode = VK_POLYGON_MODE_FILL, .lineWidth = 1.0f};
+    VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+        .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
+    VkPipelineColorBlendAttachmentState att = {.colorWriteMask = 0xf};
+    VkPipelineColorBlendStateCreateInfo blend = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+        .attachmentCount = 1, .pAttachments = &att};
+    VkDynamicState dyn[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dy = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+        .dynamicStateCount = 2, .pDynamicStates = dyn};
+    VkPipelineRenderingCreateInfo rend = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+        .colorAttachmentCount = 1, .pColorAttachmentFormats = &out_fmt};
+    VkPipelineShaderStageCreateInfo stages[2] = {
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vert, .pName = "main"},
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = frag, .pName = "main"}
+    };
+    VkGraphicsPipelineCreateInfo pi = {
+        VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &rend,
+        .stageCount = 2, .pStages = stages,
+        .pVertexInputState = &vi, .pInputAssemblyState = &ia, .pViewportState = &vp,
+        .pRasterizationState = &rs, .pMultisampleState = &ms, .pColorBlendState = &blend,
+        .pDynamicState = &dy, .layout = S3D.layout
+    };
+    VkResult res = vk_pcache_graphics(&pi, &S3D.pipeline_unorm);
+    if (res == VK_SUCCESS) {
+        out_fmt = VK_FORMAT_R8G8B8A8_SRGB;
+        res = vk_pcache_graphics(&pi, &S3D.pipeline_srgb);
+    }
+    vkDestroyShaderModule(V.dev, vert, NULL);
+    vkDestroyShaderModule(V.dev, frag, NULL);
+    if (res != VK_SUCCESS) {
+        S3D.failed = 1; return 0;
+    }
+    S3D.ready = 1;
+    LOGV("[sbs3d] Vulkan single-pass depth-reprojection pipeline initialized");
+    return 1;
+}
+
+void vk_sbs3d_init(void) {
+    int mode = VK_SBS3D_OFF;
+    float depth = 40.0f;
+    float conv = 35.0f;
+
+    const char *m = getenv("TOTK_SBS3D");
+    if (m && *m) {
+        if (!strcmp(m, "half") || !strcmp(m, "1")) mode = VK_SBS3D_HALF;
+        else if (!strcmp(m, "full") || !strcmp(m, "2")) mode = VK_SBS3D_FULL;
+        else if (!strcmp(m, "auto") || !strcmp(m, "3")) mode = VK_SBS3D_AUTO;
+        else mode = VK_SBS3D_OFF;
+    }
+    const char *d = getenv("TOTK_SBS3D_DEPTH");
+    if (d && *d) {
+        char *end = NULL; float v = strtof(d, &end);
+        if (end != d && isfinite(v)) depth = clampf(v, 0.0f, 100.0f);
+    }
+    const char *c = getenv("TOTK_SBS3D_CONVERGENCE");
+    if (c && *c) {
+        char *end = NULL; float v = strtof(c, &end);
+        if (end != c && isfinite(v)) conv = clampf(v, 0.0f, 100.0f);
+    }
+
+    atomic_store_explicit(&S3D.mode, mode, memory_order_relaxed);
+    atomic_store_explicit(&S3D.depth_bits, f2u(depth), memory_order_relaxed);
+    atomic_store_explicit(&S3D.conv_bits, f2u(conv), memory_order_relaxed);
+    if (mode != VK_SBS3D_OFF)
+        LOGV("[sbs3d] enabled at startup: mode=%d depth=%.1f%% conv=%.1f%%", mode, depth, conv);
+}
+
+int vk_sbs3d_mode(void) {
+    return atomic_load_explicit(&S3D.mode, memory_order_acquire);
+}
+
+int vk_sbs3d_active(void) {
+    return atomic_load_explicit(&S3D.mode, memory_order_acquire) != VK_SBS3D_OFF;
+}
+
+int vk_sbs3d_is_full(uint32_t win_w, uint32_t win_h) {
+    int m = vk_sbs3d_mode();
+    if (m == VK_SBS3D_FULL) return 1;
+    if (m == VK_SBS3D_AUTO) return win_h > 0 && win_w >= win_h * 3u;
+    return 0;
+}
+
+void vk_sbs3d_set(int mode, float depth_pct, float conv_pct) {
+    if (mode < VK_SBS3D_OFF || mode > VK_SBS3D_AUTO) mode = VK_SBS3D_OFF;
+    depth_pct = clampf(isfinite(depth_pct) ? depth_pct : 40.0f, 0.0f, 100.0f);
+    conv_pct  = clampf(isfinite(conv_pct)  ? conv_pct  : 35.0f, 0.0f, 100.0f);
+    atomic_store_explicit(&S3D.depth_bits, f2u(depth_pct), memory_order_relaxed);
+    atomic_store_explicit(&S3D.conv_bits, f2u(conv_pct), memory_order_relaxed);
+    atomic_store_explicit(&S3D.mode, mode, memory_order_release);
+    LOGV("[sbs3d] live update: mode=%d depth=%.1f%% conv=%.1f%%", mode, depth_pct, conv_pct);
+}
+
+void vk_sbs3d_get(int *mode, float *depth_pct, float *conv_pct) {
+    if (mode) *mode = atomic_load_explicit(&S3D.mode, memory_order_acquire);
+    if (depth_pct) *depth_pct = u2f(atomic_load_explicit(&S3D.depth_bits, memory_order_relaxed));
+    if (conv_pct) *conv_pct = u2f(atomic_load_explicit(&S3D.conv_bits, memory_order_relaxed));
+}
+
+void vk_sbs3d_begin_frame(void) {
+    S3D.cand_depth_img = VK_NULL_HANDLE;
+    S3D.cand_depth_fmt = VK_FORMAT_UNDEFINED;
+    S3D.cand_depth_w = S3D.cand_depth_h = 0;
+    S3D.cand_depth_level = S3D.cand_depth_layer = 0;
+    S3D.cand_depth_aspect = 0;
+    S3D.captured_hud = 0;
+    S3D.captured_depth = 0;
+}
+
+void vk_sbs3d_note_depth(VkImage image, VkFormat format, uint32_t w, uint32_t h,
+                         unsigned level, unsigned layer, VkImageAspectFlags aspect) {
+    if (!vk_sbs3d_active() || !image || !(aspect & VK_IMAGE_ASPECT_DEPTH_BIT)) return;
+    if ((uint64_t)w * h >= (uint64_t)S3D.cand_depth_w * S3D.cand_depth_h) {
+        S3D.cand_depth_img = image;
+        S3D.cand_depth_fmt = format;
+        S3D.cand_depth_w = w;
+        S3D.cand_depth_h = h;
+        S3D.cand_depth_level = level;
+        S3D.cand_depth_layer = layer;
+        S3D.cand_depth_aspect = aspect;
+    }
+}
+
+static void sbs_copy_depth_now(VkCommandBuffer cb) {
+    if (S3D.captured_depth || !S3D.cand_depth_img || !S3D.cand_depth_w || !S3D.cand_depth_h) return;
+    if (!sbs_image_make(&S3D.depth_copy, S3D.cand_depth_w, S3D.cand_depth_h, S3D.cand_depth_fmt, 1, 0)) return;
+    sbs_transition(cb, S3D.depth_copy.image, S3D.cand_depth_aspect,
+                   VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    VkImageCopy region = {
+        .srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, S3D.cand_depth_level, S3D.cand_depth_layer, 1},
+        .dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1},
+        .extent = {S3D.cand_depth_w, S3D.cand_depth_h, 1}
+    };
+    vkCmdCopyImage(cb, S3D.cand_depth_img, VK_IMAGE_LAYOUT_GENERAL,
+                   S3D.depth_copy.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    sbs_transition(cb, S3D.depth_copy.image, S3D.cand_depth_aspect,
+                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                   VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    S3D.captured_depth = 1;
+}
+
+void vk_sbs3d_capture_pre_ui(VkCommandBuffer cb, VkImage color_img, VkFormat color_fmt,
+                             uint32_t color_w, uint32_t color_h, unsigned color_level, unsigned color_layer) {
+    if (!vk_sbs3d_active() || S3D.captured_hud || !color_img || !color_w || !color_h) return;
+    if (!sbs_ensure_ready()) return;
+
+    /* Copy pre-UI 3D color canvas (blit handles BGRA/RGBA/sRGB conversion cleanly into RGBA8 UNORM) */
+    if (sbs_image_make(&S3D.scene3d, color_w, color_h, VK_FORMAT_R8G8B8A8_UNORM, 0, 0)) {
+        sbs_transition(cb, S3D.scene3d.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                       VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                       VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                       VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        VkImageBlit bl = {
+            .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, color_level, color_layer, 1},
+            .srcOffsets = {{0, 0, 0}, {(int32_t)color_w, (int32_t)color_h, 1}},
+            .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+            .dstOffsets = {{0, 0, 0}, {(int32_t)color_w, (int32_t)color_h, 1}}
+        };
+        vkCmdBlitImage(cb, color_img, VK_IMAGE_LAYOUT_GENERAL,
+                       S3D.scene3d.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_NEAREST);
+        sbs_transition(cb, S3D.scene3d.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                       VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        S3D.captured_hud = 1;
+    }
+
+    /* Also snapshot the main 3D depth buffer right before UI/inventory can overwrite it */
+    sbs_copy_depth_now(cb);
+    (void)color_fmt;
+}
+
+int vk_sbs3d_run(VkCommandBuffer cb, unsigned slot,
+                 VkImageView final_view, uint32_t final_w, uint32_t final_h,
+                 int32_t cx, int32_t cy, uint32_t cw, uint32_t ch,
+                 uint32_t output_w, uint32_t output_h, int srgb, int input_is_srgb, vk_post_output *out) {
+    if (!vk_sbs3d_active() || slot >= SBS_SLOTS || !final_view || !final_w || !final_h || !cw || !ch || !output_w || !output_h)
+        return 0;
+    if (!sbs_ensure_ready()) return 0;
+
+    /* If no UI pass ran this frame (e.g. cutscenes), still snapshot depth if available */
+    if (!S3D.captured_depth && S3D.cand_depth_img) {
+        sbs_copy_depth_now(cb);
+    }
+
+    VkFormat dst_fmt = srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+    sbs_image *dst = &S3D.out_slot[slot];
+    if (!sbs_image_make(dst, output_w, output_h, dst_fmt, 0, 1)) return 0;
+
+    sbs_transition(cb, dst->image, VK_IMAGE_ASPECT_COLOR_BIT,
+                   VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                   VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+
+    int has_hud = S3D.captured_hud && S3D.scene3d.raw != VK_NULL_HANDLE;
+    int has_depth = S3D.captured_depth && S3D.depth_copy.raw != VK_NULL_HANDLE;
+
+    VkDescriptorSet set = vk_alloc_set(S3D.dsl);
+    VkDescriptorImageInfo infos[3] = {
+        {S3D.linear_sampler, final_view, VK_IMAGE_LAYOUT_GENERAL},
+        {S3D.linear_sampler, has_hud ? S3D.scene3d.raw : final_view,
+         has_hud ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL},
+        {S3D.nearest_sampler, has_depth ? S3D.depth_copy.raw : final_view,
+         has_depth ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL}
+    };
+    VkWriteDescriptorSet writes[3];
+    for (unsigned i = 0; i < 3; i++) {
+        writes[i] = (VkWriteDescriptorSet){
+            VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = set,
+            .dstBinding = i,
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .pImageInfo = &infos[i]
+        };
+    }
+    vkUpdateDescriptorSets(V.dev, 3, writes, 0, NULL);
+
+    float depth_pct = u2f(atomic_load_explicit(&S3D.depth_bits, memory_order_relaxed));
+    float conv_pct  = u2f(atomic_load_explicit(&S3D.conv_bits, memory_order_relaxed));
+
+    sbs_push push = {
+        .uv_rect = {
+            (float)cx / (float)final_w,
+            (float)cy / (float)final_h,
+            (float)cw / (float)final_w,
+            (float)ch / (float)final_h
+        },
+        .sep = (depth_pct / 100.0f) * 0.045f,
+        .conv = conv_pct / 100.0f,
+        .has_depth = has_depth ? 1.0f : 0.0f,
+        .has_hud = has_hud ? 1.0f : 0.0f
+    };
+
+    VkRenderingAttachmentInfo att = {
+        VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView = (srgb && input_is_srgb) ? dst->display : dst->raw,
+        .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+        .storeOp = VK_ATTACHMENT_STORE_OP_STORE
+    };
+    VkRenderingInfo ri = {
+        VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .renderArea = {{0, 0}, {dst->w, dst->h}},
+        .layerCount = 1,
+        .colorAttachmentCount = 1,
+        .pColorAttachments = &att
+    };
+
+    vkCmdBeginRendering(cb, &ri);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, (srgb && input_is_srgb) ? S3D.pipeline_srgb : S3D.pipeline_unorm);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, S3D.layout, 0, 1, &set, 0, NULL);
+    vkCmdPushConstants(cb, S3D.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, &push);
+    VkViewport vp = {0, 0, (float)dst->w, (float)dst->h, 0.0f, 1.0f};
+    VkRect2D sc = {{0, 0}, {dst->w, dst->h}};
+    vkCmdSetViewport(cb, 0, 1, &vp);
+    vkCmdSetScissor(cb, 0, 1, &sc);
+    vkCmdDraw(cb, 3, 1, 0, 0);
+    vkCmdEndRendering(cb);
+
+    sbs_transition(cb, dst->image, VK_IMAGE_ASPECT_COLOR_BIT,
+                   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                   VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT);
+
+    if (out) *out = (vk_post_output){dst->image, dst->display, dst->w, dst->h, dst->format};
+    return 1;
+}

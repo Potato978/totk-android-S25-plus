@@ -203,6 +203,21 @@ static jboolean JNICALL native_action(JNIEnv *env, jclass cls, jint kind, jint a
     return JNI_TRUE;
 }
 
+extern void vk_sbs3d_set(int mode, float depth_pct, float conv_pct) __attribute__((weak));
+extern void vk_sbs3d_get(int *mode, float *depth_pct, float *conv_pct) __attribute__((weak));
+static void native_set_sbs3d(JNIEnv *env, jclass cls, jint mode, jfloat depth_pct, jfloat conv_pct) {
+    (void)env; (void)cls;
+    if (vk_sbs3d_set) vk_sbs3d_set((int)mode, (float)depth_pct, (float)conv_pct);
+}
+static void native_get_sbs3d(JNIEnv *env, jclass cls, jfloatArray out) {
+    (void)cls;
+    if (!out) return;
+    int mode = 0; float depth = 40.0f, conv = 35.0f;
+    if (vk_sbs3d_get) vk_sbs3d_get(&mode, &depth, &conv);
+    jfloat vals[3] = {(jfloat)mode, (jfloat)depth, (jfloat)conv};
+    (*env)->SetFloatArrayRegion(env, out, 0, 3, vals);
+}
+
 __attribute__((visibility("default"))) jint JNI_OnLoad(JavaVM *vm, void *reserved) {
     (void)reserved;
     JNIEnv *env;
@@ -242,6 +257,8 @@ __attribute__((visibility("default"))) jint JNI_OnLoad(JavaVM *vm, void *reserve
             {"nativeFeedbackEnabled", "()I", (void *)runtime_android_feedback_enabled},
             {"nativeTouchButton", "(JZ)V", (void *)runtime_android_touch_button},
             {"nativeTouchStick", "(IFF)V", (void *)runtime_android_touch_stick},
+            {"nativeSetSbs3d", "(IFF)V", (void *)native_set_sbs3d},
+            {"nativeGetSbs3d", "([F)V", (void *)native_get_sbs3d},
         };
         if ((*env)->RegisterNatives(env,cls,present_methods,sizeof present_methods/sizeof *present_methods)) {
             (*env)->ExceptionClear(env); fprintf(stderr,"[present-prerotate] RegisterNatives failed\n");

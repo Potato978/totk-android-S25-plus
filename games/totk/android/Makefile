@@ -97,7 +97,7 @@ RUNTIME_S := runtime/gate.S runtime/hle_stack.S runtime/thread_enter.S
 # The NVN layer (portable C), without the Mac's text overlay (CoreGraphics) and system-load reader (sysctl).
 ifeq ($(GPU),vk)
   BACKEND_C := $(TOTK)/android/gfx/nvn_vk.c $(TOTK)/android/gfx/vk_load.c $(TOTK)/android/gfx/vk_fmt.c $(TOTK)/android/gfx/vk_res.c $(TOTK)/android/gfx/vk_upload_pool.c \
-    $(TOTK)/android/gfx/vk_shader.c $(TOTK)/android/gfx/vk_compute.c $(TOTK)/android/gfx/vk_pcache.c $(TOTK)/android/gfx/vk_seed_io.c $(TOTK)/android/gfx/vk_shader_xlate.c $(TOTK)/android/gfx/vk_draw.c $(TOTK)/android/gfx/vk_canvas.c $(TOTK)/android/gfx/vk_post.c $(TOTK)/android/gfx/vk_framegen.c $(TOTK)/android/gfx/vk_record.c $(TOTK)/android/gfx/vk_gpuprof.c $(TOTK)/android/gfx/vk_overlay.c \
+    $(TOTK)/android/gfx/vk_shader.c $(TOTK)/android/gfx/vk_compute.c $(TOTK)/android/gfx/vk_pcache.c $(TOTK)/android/gfx/vk_seed_io.c $(TOTK)/android/gfx/vk_shader_xlate.c $(TOTK)/android/gfx/vk_draw.c $(TOTK)/android/gfx/vk_canvas.c $(TOTK)/android/gfx/vk_post.c $(TOTK)/android/gfx/vk_sbs3d.c $(TOTK)/android/gfx/vk_framegen.c $(TOTK)/android/gfx/vk_record.c $(TOTK)/android/gfx/vk_gpuprof.c $(TOTK)/android/gfx/vk_overlay.c \
     $(TOTK)/runtime/fps_hybrid_runtime.c $(TOTK)/runtime/fps_adaptive_runtime.c
   BACKEND_C += $(TOTK)/android/gfx/vk_framegen_qcom.c $(TOTK)/android/gfx/vk_framegen_lsfg.c
   # Runtime framegen policies need GPU_VK (non-Vulkan callers use header no-ops).
@@ -239,7 +239,7 @@ $(OUT)/vkprobe: $(TOTK)/android/vkprobe/vkprobe.c
 #   make -C android vktest TARGET=linux CC=cc OUT=<scratch>/vk
 # Builds vktest, vkdrawtest, vkrectest, vkrecspantest, vkpipetest, threadplacetest and vkdraw-seed/.
 VKTEST_SRC := $(TOTK)/android/gfx/nvn_vk.c $(TOTK)/android/gfx/vk_load.c $(TOTK)/android/gfx/vk_fmt.c $(TOTK)/android/gfx/vk_res.c $(TOTK)/android/gfx/vk_upload_pool.c \
-  $(TOTK)/android/gfx/vk_shader.c $(TOTK)/android/gfx/vk_compute.c $(TOTK)/android/gfx/vk_pcache.c $(TOTK)/android/gfx/vk_seed_io.c $(TOTK)/android/gfx/vk_shader_xlate.c $(TOTK)/android/gfx/vk_draw.c $(TOTK)/android/gfx/vk_canvas.c $(TOTK)/android/gfx/vk_post.c $(TOTK)/android/gfx/vk_framegen.c $(TOTK)/android/gfx/vk_record.c $(TOTK)/android/gfx/vk_gpuprof.c $(TOTK)/android/gfx/vk_overlay.c $(TOTK)/third_party/d2r_gfx/gfx/nvn/nvn_tex.c \
+  $(TOTK)/android/gfx/vk_shader.c $(TOTK)/android/gfx/vk_compute.c $(TOTK)/android/gfx/vk_pcache.c $(TOTK)/android/gfx/vk_seed_io.c $(TOTK)/android/gfx/vk_shader_xlate.c $(TOTK)/android/gfx/vk_draw.c $(TOTK)/android/gfx/vk_canvas.c $(TOTK)/android/gfx/vk_post.c $(TOTK)/android/gfx/vk_sbs3d.c $(TOTK)/android/gfx/vk_framegen.c $(TOTK)/android/gfx/vk_record.c $(TOTK)/android/gfx/vk_gpuprof.c $(TOTK)/android/gfx/vk_overlay.c $(TOTK)/third_party/d2r_gfx/gfx/nvn/nvn_tex.c \
   $(TOTK)/third_party/d2r_gfx/gfx/nvn/nvn_dirty.c $(TOTK)/third_party/d2r_gfx/gfx/nvn/totk_lifelog.c \
   $(TOTK)/third_party/d2r_gfx/gfx/tex/nvn_deswizzle.c $(TOTK)/android/gfx/host_test_support.c $(TOTK)/runtime/frame_timeline.c $(TOTK)/runtime/frame_fence.c \
   $(TOTK)/runtime/fps_hybrid_runtime.c $(TOTK)/runtime/fps_adaptive_runtime.c

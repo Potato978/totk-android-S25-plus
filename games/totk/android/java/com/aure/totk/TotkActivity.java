@@ -11,6 +11,7 @@ import android.os.Bundle;
 import android.util.Log;
 import android.view.AttachedSurfaceControl;
 import android.view.Display;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.WindowManager;
 import com.aure.totk.companion.AssetStore;
@@ -30,6 +31,8 @@ public final class TotkActivity extends NativeActivity {
     /** Copies the saves to the player's save folder after each in-game save (null when no folder is set). */
     private SaveMirror.Watcher saves;
     private TouchOverlay touchOverlay;
+    private Sbs3dOverlay sbs3dOverlay;
+    private boolean sbsThumbLDown, sbsThumbRDown;
     private GameDisplaySleep displaySleep;
     private boolean displayPaused, pauseSavesFlushed;
     private volatile boolean callPaused;
@@ -74,6 +77,8 @@ public final class TotkActivity extends NativeActivity {
     private static native String nativeBootProgress(long[] counts);
     static native void nativeTouchButton(long mask, boolean down);
     static native void nativeTouchStick(int stick, float x, float y);
+    static native void nativeSetSbs3d(int mode, float depthPct, float convPct);
+    static native void nativeGetSbs3d(float[] out);
     private boolean keepRunningUnfocused() {
         try {
             java.io.File env = new java.io.File(getFilesDir(), "game/totk.env");
@@ -307,6 +312,7 @@ public final class TotkActivity extends NativeActivity {
         int given = nativeFeedbackEnabled();   // what start_game gave the game (TOTK_RUMBLE / TOTK_GYRO and the hardware)
         if (given != 0 && !isFinishing()) feedback = new GameFeedback(this, given);
         if (!isFinishing()) { try { touchOverlay = new TouchOverlay(this); } catch (Throwable t) { Log.e("TotkGame", "TouchOverlay init failed", t); } }
+        if (!isFinishing()) { try { sbs3dOverlay = new Sbs3dOverlay(this); } catch (Throwable t) { Log.e("TotkGame", "Sbs3dOverlay init failed", t); } }
         registerCallGuard();
         if (nativeGameDisplayPauseEnabled()) displaySleep = new GameDisplaySleep(this, this::displaySleepChanged);
         if (!updateChecked) {
@@ -373,6 +379,7 @@ public final class TotkActivity extends NativeActivity {
         if (resumed) ensureMainDisplay();
         if (resumed && !displayPaused && !callPaused && !updateOpen && !exitNoticeOpen && keepRunningUnfocused()) nativeGameFocus(true, false);
         if (companion != null && getDisplay() != null) companion.onDisplayChanged(getDisplay().getDisplayId());
+        if (sbs3dOverlay != null) sbs3dOverlay.onDisplayChanged();
         if (displaySleep != null) displaySleep.refresh();
         if (audioManager != null) onAudioModeChanged(audioManager.getMode());
     }
@@ -471,5 +478,21 @@ public final class TotkActivity extends NativeActivity {
         if (feedback != null) { feedback.close(); feedback = null; }
         // Native onDestroy exits the process, so all Java teardown must precede this call.
         super.onDestroy();
+    }
+
+    @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        if (sbs3dOverlay != null && event != null) {
+            int code = event.getKeyCode();
+            if (code == KeyEvent.KEYCODE_BUTTON_THUMBL || code == KeyEvent.KEYCODE_BUTTON_THUMBR) {
+                boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
+                if (code == KeyEvent.KEYCODE_BUTTON_THUMBL) sbsThumbLDown = down;
+                if (code == KeyEvent.KEYCODE_BUTTON_THUMBR) sbsThumbRDown = down;
+                if (down && event.getRepeatCount() == 0 && sbsThumbLDown && sbsThumbRDown) {
+                    runOnUiThread(() -> { if (sbs3dOverlay != null) sbs3dOverlay.toggleDialog(); });
+                    return true;
+                }
+            }
+        }
+        return super.dispatchKeyEvent(event);
     }
 }

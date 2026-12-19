@@ -31,7 +31,7 @@ static unsigned slot(const vk_canvas_image *image) {
     }
     return oldest;
 }
-void vk_canvas_init(int native_ui,int framegen,int ui_aspect) { vk_canvas_on=native_ui||framegen||ui_aspect; }
+void vk_canvas_init(int native_ui,int framegen,int ui_aspect) { (void)native_ui; (void)framegen; (void)ui_aspect; vk_canvas_on=1; }
 int vk_canvas_ui_shader(const char *key,int after) {
     static const char *const keys[]={"7f2113e2","e9fd7b43","a662e313","16684efc","3e11cee5",
         "48c18ae6","35cbc686","4872bec9","9f47ed90","1a40e5f5","2117f58b","8d4e36d0","1469983f"};
