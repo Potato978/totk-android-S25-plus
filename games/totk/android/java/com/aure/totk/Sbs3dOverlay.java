@@ -45,6 +45,7 @@ final class Sbs3dOverlay {
     private static final String[] MODE_ENV    = {"", "half", "full", "auto"};
 
     private final Activity activity;
+    private final XrDisplayBridge xrBridge;
     private final float dp;
     private TextView pillButton;
     private AlertDialog dialog;
@@ -54,8 +55,9 @@ final class Sbs3dOverlay {
     private float depthPct = 40f;
     private float convPct = 35f;
 
-    Sbs3dOverlay(Activity activity) {
+    Sbs3dOverlay(Activity activity, XrDisplayBridge xrBridge) {
         this.activity = activity;
+        this.xrBridge = xrBridge;
         this.dp = activity.getResources().getDisplayMetrics().density;
         loadInitialState();
         attachPillButton();
@@ -166,6 +168,40 @@ final class Sbs3dOverlay {
         dispStatus.setTextSize(12f);
         dispStatus.setPadding(0, px(4), 0, px(12));
         root.addView(dispStatus);
+
+        // Direct XR Glasses Output (bypasses Samsung DeX)
+        if (xrBridge != null) {
+            TextView xrBtn = new TextView(activity);
+            xrBtn.setTextSize(13f);
+            xrBtn.setTypeface(Typeface.DEFAULT_BOLD);
+            xrBtn.setGravity(Gravity.CENTER);
+            xrBtn.setPadding(px(10), px(10), px(10), px(10));
+            xrBtn.setFocusable(true);
+            xrBtn.setClickable(true);
+            Runnable refreshXr = () -> {
+                boolean active = xrBridge.isEnabled();
+                boolean hasExt = xrBridge.findExternalDisplay() != null;
+                xrBtn.setText(active
+                        ? (xrBridge.isAttached() ? "Direct XR Output: ON (Tap to Return to Phone)" : "Direct XR Output: Waiting for Glasses...")
+                        : (hasExt ? "Send Directly to XR Glasses (No DeX)" : "Direct XR Output (Turn DeX OFF & Plug In)"));
+                xrBtn.setTextColor(active ? Color.WHITE : 0xFFE0F7FA);
+                GradientDrawable bg = new GradientDrawable();
+                bg.setCornerRadius(px(8));
+                bg.setColor(active ? 0xFF2E7D32 : 0xFF1B2430);
+                bg.setStroke(px(1), active ? 0xFF66BB6A : (hasExt ? 0xFF4DD0E1 : 0xFF37474F));
+                xrBtn.setBackground(bg);
+                dispStatus.setText(describeDisplay());
+            };
+            xrBtn.setOnClickListener(v -> {
+                xrBridge.setEnabled(!xrBridge.isEnabled());
+                refreshXr.run();
+            });
+            refreshXr.run();
+            LinearLayout.LayoutParams xlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            xlp.bottomMargin = px(12);
+            root.addView(xrBtn, xlp);
+        }
 
         // Mode row (Off / Half-SBS / Full-SBS / Auto)
         TextView modeHdr = new TextView(activity);
@@ -376,6 +412,7 @@ final class Sbs3dOverlay {
     }
 
     private String describeDisplay() {
+        if (xrBridge != null && (xrBridge.isAttached() || xrBridge.findExternalDisplay() != null)) return xrBridge.describeStatus();
         Display d = activity.getWindow() != null ? activity.getWindow().getDecorView().getDisplay() : null;
         if (d == null) return "Display: Active";
         Display.Mode cur = d.getMode();

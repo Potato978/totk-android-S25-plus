@@ -203,6 +203,7 @@ static jboolean JNICALL native_action(JNIEnv *env, jclass cls, jint kind, jint a
     return JNI_TRUE;
 }
 
+extern void runtime_android_external_surface(JNIEnv *env, jclass cls, jobject surface, jint display_id);
 extern void vk_sbs3d_set(int mode, float depth_pct, float conv_pct) __attribute__((weak));
 extern void vk_sbs3d_get(int *mode, float *depth_pct, float *conv_pct) __attribute__((weak));
 static void native_set_sbs3d(JNIEnv *env, jclass cls, jint mode, jfloat depth_pct, jfloat conv_pct) {
@@ -259,6 +260,7 @@ __attribute__((visibility("default"))) jint JNI_OnLoad(JavaVM *vm, void *reserve
             {"nativeTouchStick", "(IFF)V", (void *)runtime_android_touch_stick},
             {"nativeSetSbs3d", "(IFF)V", (void *)native_set_sbs3d},
             {"nativeGetSbs3d", "([F)V", (void *)native_get_sbs3d},
+            {"nativeSetExternalSurface", "(Landroid/view/Surface;I)V", (void *)runtime_android_external_surface},
         };
         if ((*env)->RegisterNatives(env,cls,present_methods,sizeof present_methods/sizeof *present_methods)) {
             (*env)->ExceptionClear(env); fprintf(stderr,"[present-prerotate] RegisterNatives failed\n");

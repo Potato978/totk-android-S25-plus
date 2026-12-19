@@ -2585,6 +2585,35 @@ done:
     (*env)->PopLocalFrame(env, NULL);
     return ready;
 }
+
+static ANativeWindow *g_ext_window;
+static int g_ext_display_id = -1;
+
+void runtime_android_external_surface(JNIEnv *env, jclass cls, jobject surface, jint display_id) {
+    (void)cls;
+    if (g_ext_window) {
+        ANativeWindow_release(g_ext_window);
+        g_ext_window = NULL;
+        g_ext_display_id = -1;
+    }
+    if (surface) {
+        ANativeWindow *ext = ANativeWindow_fromSurface(env, surface);
+        if (ext) {
+            g_ext_window = ext;
+            g_ext_display_id = (int)display_id;
+            g_window_epoch = vk_window_set(g_ext_window, NULL, g_ext_display_id);
+            fprintf(stderr, "[xr-display] hooked Vulkan presenter directly to external display %d\n", g_ext_display_id);
+            return;
+        }
+    }
+    if (g_window) {
+        g_window_epoch = vk_window_set(g_window, g_surface_parent_window, g_window_display_id);
+        fprintf(stderr, "[xr-display] restored Vulkan presenter to main phone display\n");
+    } else {
+        if (!g_ext_window) (void)vk_window_set(NULL, NULL, -1);
+    }
+}
+
 static void window_clear(ANativeActivity *a) {
     /* Unpublish before removing the Java layer or dropping our window refs. */
     present_transform_update(a,0);
@@ -2602,6 +2631,7 @@ static void window_clear(ANativeActivity *a) {
     g_window_display_id = -1;
 }
 static void surface_parent_retry(ANativeActivity *a, ANativeWindow *w, const char *event) {
+    if (g_ext_window) return;
     if (w && w == g_window) frame_rate_hint_update(a);
     if (w && w == g_window && g_window_ahb && !g_surface_parent_window && surface_parent_create(a, event))
         g_window_epoch = vk_window_set(g_window, g_surface_parent_window, g_window_display_id);
@@ -2615,29 +2645,31 @@ static void on_window_created(ANativeActivity *a, ANativeWindow *w) {
     g_window_ahb = !present || !*present || !strcmp(present, "ahb");
     frame_rate_hint_update(a);
     if (g_window_ahb) surface_parent_create(a, "created");
-    g_window_epoch = vk_window_set(w, g_surface_parent_window, g_window_display_id);
-    present_transform_update(a,g_window_epoch);
-    present_timeline_lifecycle(1, -1);
+    if (!g_ext_window) {
+        g_window_epoch = vk_window_set(w, g_surface_parent_window, g_window_display_id);
+        present_transform_update(a,g_window_epoch);
+        present_timeline_lifecycle(1, -1);
+    }
 }
 static void on_window_destroyed(ANativeActivity *a, ANativeWindow *w) { (void)w; window_clear(a); }
 static void on_window_resized(ANativeActivity *a, ANativeWindow *w) {
     surface_parent_retry(a, w, "resized");
-    vk_window_resized(w, g_window_epoch);
+    if (!g_ext_window) vk_window_resized(w, g_window_epoch);
 }
 static void on_window_redraw(ANativeActivity *a, ANativeWindow *w) {
     surface_parent_retry(a, w, "redraw-needed");
-    vk_window_resized(w, g_window_epoch);
+    if (!g_ext_window) vk_window_resized(w, g_window_epoch);
 }
 static void on_content_rect_changed(ANativeActivity *a, const ARect *rect) {
     (void)rect;
     surface_parent_retry(a, g_window, "content-rect");
-    vk_window_resized(g_window, g_window_epoch);
+    if (!g_ext_window) vk_window_resized(g_window, g_window_epoch);
 }
 static void on_configuration_changed(ANativeActivity *a) {
     present_timeline_lifecycle(-1, -1);
     focus_trace_reset("configuration_changed", 0);
     surface_parent_retry(a, g_window, "configuration-changed");
-    vk_window_resized(g_window, g_window_epoch);
+    if (!g_ext_window) vk_window_resized(g_window, g_window_epoch);
 }
 static void on_queue_created(ANativeActivity *a, AInputQueue *q) {
     (void)a; g_queue = q;
@@ -2654,7 +2686,7 @@ static void on_focus(ANativeActivity *a, int focused) {
     if (focused) immersive(a);
     if (focused) {
         surface_parent_retry(a, g_window, "focus");
-        vk_window_resized(g_window, g_window_epoch);
+        if (!g_ext_window) vk_window_resized(g_window, g_window_epoch);
     } else { runtime_gamepad_clear(); runtime_feedback_quiet(); }   /* releases may not arrive while another window has focus; no rumble meanwhile */
 }
 /* UI-thread facets: neither focus nor display wake can undo a lifecycle pause.
@@ -2757,7 +2789,7 @@ static void on_resume(ANativeActivity *a) {
     android_game_lifecycle_pause(0);
     if (g_window) frame_rate_hint_update(a);
     /* The focus facet may still hold the gate until the window regains focus. */
-    vk_window_resized(g_window, g_window_epoch);
+    if (!g_ext_window) vk_window_resized(g_window, g_window_epoch);
     present_transform_update(a,g_window_epoch);
 }
 static void on_destroy(ANativeActivity *a) {

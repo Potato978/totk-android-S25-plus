@@ -32,6 +32,7 @@ public final class TotkActivity extends NativeActivity {
     private SaveMirror.Watcher saves;
     private TouchOverlay touchOverlay;
     private Sbs3dOverlay sbs3dOverlay;
+    private XrDisplayBridge xrBridge;
     private boolean sbsThumbLDown, sbsThumbRDown;
     private GameDisplaySleep displaySleep;
     private boolean displayPaused, pauseSavesFlushed;
@@ -79,6 +80,7 @@ public final class TotkActivity extends NativeActivity {
     static native void nativeTouchStick(int stick, float x, float y);
     static native void nativeSetSbs3d(int mode, float depthPct, float convPct);
     static native void nativeGetSbs3d(float[] out);
+    static native void nativeSetExternalSurface(android.view.Surface surface, int displayId);
     private boolean keepRunningUnfocused() {
         try {
             java.io.File env = new java.io.File(getFilesDir(), "game/totk.env");
@@ -312,7 +314,7 @@ public final class TotkActivity extends NativeActivity {
         int given = nativeFeedbackEnabled();   // what start_game gave the game (TOTK_RUMBLE / TOTK_GYRO and the hardware)
         if (given != 0 && !isFinishing()) feedback = new GameFeedback(this, given);
         if (!isFinishing()) { try { touchOverlay = new TouchOverlay(this); } catch (Throwable t) { Log.e("TotkGame", "TouchOverlay init failed", t); } }
-        if (!isFinishing()) { try { sbs3dOverlay = new Sbs3dOverlay(this); } catch (Throwable t) { Log.e("TotkGame", "Sbs3dOverlay init failed", t); } }
+        if (!isFinishing()) { try { xrBridge = new XrDisplayBridge(this, () -> { if (sbs3dOverlay != null) sbs3dOverlay.onDisplayChanged(); }); sbs3dOverlay = new Sbs3dOverlay(this, xrBridge); } catch (Throwable t) { Log.e("TotkGame", "Sbs3dOverlay/XrDisplayBridge init failed", t); } }
         registerCallGuard();
         if (nativeGameDisplayPauseEnabled()) displaySleep = new GameDisplaySleep(this, this::displaySleepChanged);
         if (!updateChecked) {
@@ -465,6 +467,7 @@ public final class TotkActivity extends NativeActivity {
         super.onStop();
     }
     @Override protected void onDestroy() {
+        if (xrBridge != null) { xrBridge.close(); xrBridge = null; }
         if (displaySleep != null) { displaySleep.close(); displaySleep = null; }
         unregisterCallGuard();
         exitNotice.pause();
