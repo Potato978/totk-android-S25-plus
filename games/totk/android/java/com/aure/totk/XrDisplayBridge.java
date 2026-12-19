@@ -6,8 +6,10 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
 import android.hardware.display.DisplayManager;
 import android.hardware.usb.UsbDevice;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -18,6 +20,9 @@ import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.TextView;
@@ -26,10 +31,13 @@ import android.widget.TextView;
  * Hooks the game's Vulkan presenter directly into external XR glasses (XREAL Air 2 / One)
  * via Android's Presentation API — completely bypassing Samsung DeX and requiring NO Shizuku.
  *
- * Glasses display: pure 3D game output (no touch controls or overlays).
- * Phone screen: dark OLED-friendly touch controller pad with TouchOverlay joysticks + 3D menu pill.
- * Auto mode: detects XREAL Air / Air 2 on plug-in, switches hardware to 3840x1080 Full-SBS via USB HID,
- * attaches Presentation, and switches TotK to Full-SBS; restores 2D on phone when unplugged.
+ * Follows official Android Presentation & XREAL Air 2 3840x1080 Full-SBS specifications:
+ * - Fullscreen no-title-bar Presentation theme with edge-to-edge system bar hiding and
+ *   SurfaceHolder.setFixedSize(physW, physH) so left [0..1919] and right [1920..3839] eyes
+ *   map 1:1 with zero dialog padding, inset shift, or aspect distortion.
+ * - Survives live 2D <-> 3D DisplayPort re-enumeration (which drops and re-adds the display
+ *   1.5-3.0s later while USB stays connected) with automatic re-attach retries.
+ * - Pure 3D game output on glasses (no phone touch UI); touch pad + 3D pill stay on phone.
  */
 final class XrDisplayBridge implements DisplayManager.DisplayListener {
     private static final String TAG = "TotkXrDisplay";
@@ -55,10 +63,16 @@ final class XrDisplayBridge implements DisplayManager.DisplayListener {
     private XrPresentation presentation;
     private int activeDisplayId = -1;
     private int activeWidth, activeHeight;
+    private int dismissRetries;
     private FrameLayout phoneBackdrop;
     private TextView phoneBackdropLabel;
     private boolean closed;
     private String lastError = "";
+
+    private static void log(String msg) {
+        Log.i(TAG, msg);
+        System.err.println("[xr-display] " + msg);
+    }
 
     XrDisplayBridge(Activity activity, Listener listener) {
         this.activity = activity;
@@ -72,7 +86,7 @@ final class XrDisplayBridge implements DisplayManager.DisplayListener {
 
         if (dm != null) dm.registerDisplayListener(this, main);
         // Check if glasses are already plugged in at launch
-        main.postDelayed(this::checkAutoAttach, 400);
+        main.postDelayed(this::checkAutoAttach, 450);
     }
 
     boolean isAutoMode() { return autoMode; }
@@ -88,6 +102,7 @@ final class XrDisplayBridge implements DisplayManager.DisplayListener {
         activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean("xrAutoMode", auto).apply();
         if (auto) {
             hidRequestedForSession = false;
+            dismissRetries = 0;
             checkAutoAttach();
         }
         notifyStateChanged();
@@ -95,12 +110,9 @@ final class XrDisplayBridge implements DisplayManager.DisplayListener {
 
     void onActivityResumed() {
         if (closed) return;
+        dismissRetries = 0;
         if ((autoMode || enabled) && !isAttached()) {
-            main.postDelayed(() -> {
-                if (closed || isAttached()) return;
-                if (autoMode) checkAutoAttach();
-                else if (enabled) refresh();
-            }, 250);
+            scheduleAttachRetries();
         }
     }
 
@@ -108,6 +120,7 @@ final class XrDisplayBridge implements DisplayManager.DisplayListener {
         if (closed) return;
         this.enabled = enable;
         this.lastError = "";
+        this.dismissRetries = 0;
         if (enable) {
             maybeSwitchAirTo3d();
             refresh();
@@ -131,6 +144,17 @@ final class XrDisplayBridge implements DisplayManager.DisplayListener {
             enabled = true;
             maybeSwitchAirTo3d();
             refresh();
+        }
+    }
+
+    private void scheduleAttachRetries() {
+        int[] delays = {350, 1100, 2300};
+        for (int delayMs : delays) {
+            main.postDelayed(() -> {
+                if (closed || isAttached()) return;
+                if (autoMode) checkAutoAttach();
+                else if (enabled) refresh();
+            }, delayMs);
         }
     }
 
@@ -212,6 +236,7 @@ final class XrDisplayBridge implements DisplayManager.DisplayListener {
         }
         if (presentation != null && presentation.isShowing() && activeDisplayId == ext.getDisplayId()) {
             presentation.applyPreferredMode(ext);
+            presentation.applySurfaceFixedSize(ext);
             updatePhoneBackdrop();
             notifyStateChanged();
             return;
@@ -219,27 +244,42 @@ final class XrDisplayBridge implements DisplayManager.DisplayListener {
         detach();
         try {
             lastError = "";
+            Display.Mode mode = ext.getMode();
+            int pw = mode != null ? mode.getPhysicalWidth() : 0;
+            int ph = mode != null ? mode.getPhysicalHeight() : 0;
             final XrPresentation next = new XrPresentation(activity, ext);
             next.setOnDismissListener(d -> {
                 if (presentation == next) {
-                    Log.w(TAG, "XR Presentation dismissed by system (displayId=" + activeDisplayId + ")");
+                    int deadId = activeDisplayId;
+                    log("XR Presentation dismissed by system (displayId=" + deadId + ")");
                     if (lastError.isEmpty()) lastError = "Presentation dismissed by OS";
                     presentation = null;
                     activeDisplayId = -1;
                     activeWidth = activeHeight = 0;
+                    try { TotkActivity.nativeSetExternalSurface(null, -1); } catch (Throwable ignored) {}
                     updatePhoneBackdrop();
                     notifyAttachIfChanged(false, 0, 0);
                     notifyStateChanged();
+                    if (!closed && (autoMode || enabled) && dismissRetries < 4
+                            && (findExternalDisplay() != null || isXrealAirConnected())) {
+                        dismissRetries++;
+                        main.postDelayed(() -> {
+                            if (!closed && !isAttached() && (autoMode || enabled)) refresh();
+                        }, 600);
+                    }
                 }
             });
             next.show();
             presentation = next;
             activeDisplayId = ext.getDisplayId();
+            dismissRetries = 0;
             updatePhoneBackdrop();
-            Log.i(TAG, "Opened direct XR Presentation on display " + activeDisplayId + " (" + ext.getName() + ")");
+            log("Opened fullscreen XR Presentation on display " + activeDisplayId
+                    + " (" + ext.getName() + ", phys=" + pw + "x" + ph + ")");
         } catch (Throwable t) {
             Log.e(TAG, "Failed to open XR Presentation", t);
             lastError = t.getClass().getSimpleName() + (t.getMessage() != null ? ": " + t.getMessage() : "");
+            log("Failed to open XR Presentation: " + lastError);
             presentation = null;
             activeDisplayId = -1;
             updatePhoneBackdrop();
@@ -301,7 +341,6 @@ final class XrDisplayBridge implements DisplayManager.DisplayListener {
                     phoneBackdropLabel.setText("XR Glasses Active (" + res + ") — Phone Touch Pad");
                 }
                 if (phoneBackdrop.getParent() == null) {
-                    // Add at index 0 so Sbs3dOverlay's 3D pill and TouchOverlay's panel stay above it
                     vg.addView(phoneBackdrop, 0, new FrameLayout.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
                 }
@@ -327,69 +366,126 @@ final class XrDisplayBridge implements DisplayManager.DisplayListener {
 
     @Override public void onDisplayAdded(int displayId) {
         if (closed || displayId == Display.DEFAULT_DISPLAY) return;
+        log("onDisplayAdded id=" + displayId + " auto=" + autoMode + " enabled=" + enabled);
+        dismissRetries = 0;
         if (autoMode) {
             enabled = true;
             maybeSwitchAirTo3d();
-            refresh();
+            scheduleAttachRetries();
         } else if (enabled) {
-            refresh();
+            scheduleAttachRetries();
         } else {
             notifyStateChanged();
         }
     }
 
     @Override public void onDisplayRemoved(int displayId) {
+        log("onDisplayRemoved id=" + displayId + " active=" + activeDisplayId);
         if (displayId == activeDisplayId) {
             detach();
         }
-        // Only clear session state if no external display remains (not during DP 2D->3D re-enumeration)
+        // Only clear session state if BOTH the DP display AND the XREAL USB device are gone
+        // (avoids clearing enabled during a live 2D <-> 3D DisplayPort re-enumeration).
         main.postDelayed(() -> {
-            if (!closed && findExternalDisplay() == null) {
+            if (!closed && findExternalDisplay() == null && !isXrealAirConnected()) {
                 hidRequestedForSession = false;
                 if (autoMode) enabled = false;
                 notifyStateChanged();
             }
-        }, 1200);
+        }, 3500);
         notifyStateChanged();
     }
 
     @Override public void onDisplayChanged(int displayId) {
-        if (displayId == activeDisplayId && presentation != null) {
-            Display ext = findExternalDisplay();
-            if (ext != null) {
-                presentation.applyPreferredMode(ext);
-                Display.Mode m = ext.getMode();
-                if (m != null && m.getPhysicalWidth() > 0) {
-                    activeWidth = m.getPhysicalWidth();
-                    activeHeight = m.getPhysicalHeight();
+        if (closed || displayId == Display.DEFAULT_DISPLAY) return;
+        Display ext = findExternalDisplay();
+        if (displayId == activeDisplayId && presentation != null && presentation.isShowing() && ext != null) {
+            presentation.applyPreferredMode(ext);
+            presentation.applySurfaceFixedSize(ext);
+            Display.Mode m = ext.getMode();
+            if (m != null && m.getPhysicalWidth() > 0) {
+                int pw = m.getPhysicalWidth(), ph = m.getPhysicalHeight();
+                if (pw != activeWidth || ph != activeHeight) {
+                    log("onDisplayChanged id=" + displayId + " mode=" + pw + "x" + ph);
+                    activeWidth = pw;
+                    activeHeight = ph;
                     updatePhoneBackdrop();
                     notifyAttachIfChanged(true, activeWidth, activeHeight);
                 }
             }
+        } else if ((autoMode || enabled) && !isAttached() && ext != null) {
+            scheduleAttachRetries();
         }
         notifyStateChanged();
     }
 
     private final class XrPresentation extends Presentation implements SurfaceHolder.Callback {
         private final Display targetDisplay;
+        private SurfaceView surfaceView;
 
         XrPresentation(Context outerContext, Display display) {
-            super(outerContext, display);
+            super(outerContext, display, android.R.style.Theme_Black_NoTitleBar_Fullscreen);
             this.targetDisplay = display;
         }
 
         @Override protected void onCreate(Bundle savedInstanceState) {
             super.onCreate(savedInstanceState);
-            if (getWindow() != null) {
-                getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            requestWindowFeature(Window.FEATURE_NO_TITLE);
+            Window win = getWindow();
+            if (win != null) {
+                win.setBackgroundDrawable(new ColorDrawable(Color.BLACK));
+                win.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS);
+                win.setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT);
+                WindowManager.LayoutParams lp = win.getAttributes();
+                lp.width = WindowManager.LayoutParams.MATCH_PARENT;
+                lp.height = WindowManager.LayoutParams.MATCH_PARENT;
+                lp.x = 0;
+                lp.y = 0;
+                lp.gravity = Gravity.TOP | Gravity.START;
+                if (Build.VERSION.SDK_INT >= 30) {
+                    lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+                } else if (Build.VERSION.SDK_INT >= 28) {
+                    lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                }
+                win.setAttributes(lp);
+                if (Build.VERSION.SDK_INT >= 30) {
+                    win.setDecorFitsSystemWindows(false);
+                }
             }
+
             FrameLayout root = new FrameLayout(getContext());
             root.setBackgroundColor(Color.BLACK);
-            SurfaceView sv = new SurfaceView(getContext());
-            sv.getHolder().addCallback(this);
-            root.addView(sv, new FrameLayout.LayoutParams(
+            root.setFitsSystemWindows(false);
+
+            surfaceView = new SurfaceView(getContext());
+            surfaceView.setFitsSystemWindows(false);
+            surfaceView.getHolder().addCallback(this);
+            applySurfaceFixedSize(targetDisplay);
+
+            root.addView(surfaceView, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
             setContentView(root);
+
+            if (win != null && Build.VERSION.SDK_INT >= 30) {
+                View decor = win.getDecorView();
+                decor.post(() -> {
+                    WindowInsetsController ctrl = decor.getWindowInsetsController();
+                    if (ctrl != null) {
+                        ctrl.hide(WindowInsets.Type.systemBars());
+                        ctrl.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                    }
+                });
+            }
+        }
+
+        void applySurfaceFixedSize(Display d) {
+            if (surfaceView == null || d == null) return;
+            Display.Mode m = d.getMode();
+            if (m != null && m.getPhysicalWidth() > 0 && m.getPhysicalHeight() > 0) {
+                surfaceView.getHolder().setFixedSize(m.getPhysicalWidth(), m.getPhysicalHeight());
+            }
         }
 
         void applyPreferredMode(Display d) {
@@ -408,19 +504,21 @@ final class XrDisplayBridge implements DisplayManager.DisplayListener {
                 if (lp.preferredDisplayModeId != best3840.getModeId()) {
                     lp.preferredDisplayModeId = best3840.getModeId();
                     getWindow().setAttributes(lp);
-                    Log.i(TAG, "XR Presentation requested 3840x1080 modeId=" + best3840.getModeId());
+                    log("XR Presentation requested 3840x1080 modeId=" + best3840.getModeId());
                 }
             }
         }
 
         @Override public void surfaceCreated(SurfaceHolder holder) {
             if (holder == null || holder.getSurface() == null || !holder.getSurface().isValid()) return;
+            applySurfaceFixedSize(targetDisplay);
             Display.Mode m = targetDisplay.getMode();
             activeWidth = m != null ? m.getPhysicalWidth() : 0;
             activeHeight = m != null ? m.getPhysicalHeight() : 0;
             try {
                 TotkActivity.nativeSetExternalSurface(holder.getSurface(), targetDisplay.getDisplayId());
-                Log.i(TAG, "Attached Vulkan presenter directly to XR surface (" + activeWidth + "x" + activeHeight + ")");
+                log("Attached Vulkan presenter to XR surface (display=" + targetDisplay.getDisplayId()
+                        + ", phys=" + activeWidth + "x" + activeHeight + ")");
             } catch (Throwable t) {
                 Log.e(TAG, "nativeSetExternalSurface failed", t);
             }
@@ -435,7 +533,7 @@ final class XrDisplayBridge implements DisplayManager.DisplayListener {
             activeHeight = height;
             try {
                 TotkActivity.nativeSetExternalSurface(holder.getSurface(), targetDisplay.getDisplayId());
-                Log.i(TAG, "XR surface resized to " + width + "x" + height);
+                log("XR surfaceChanged: " + width + "x" + height + " (display=" + targetDisplay.getDisplayId() + ")");
             } catch (Throwable t) {
                 Log.e(TAG, "nativeSetExternalSurface resize failed", t);
             }
@@ -448,7 +546,7 @@ final class XrDisplayBridge implements DisplayManager.DisplayListener {
             activeWidth = activeHeight = 0;
             try {
                 TotkActivity.nativeSetExternalSurface(null, -1);
-                Log.i(TAG, "Detached XR surface; restored phone display");
+                log("Detached XR surface; restored phone display");
             } catch (Throwable ignored) {}
             updatePhoneBackdrop();
             notifyAttachIfChanged(false, 0, 0);

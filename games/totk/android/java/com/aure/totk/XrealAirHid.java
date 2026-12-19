@@ -183,6 +183,7 @@ final class XrealAirHid {
 
     private void setStatus(String s) {
         lastStatus = s;
+        System.err.println("[xreal-hid] " + s);
         if (onStatusChanged != null) main.post(onStatusChanged);
     }
 
@@ -214,6 +215,11 @@ final class XrealAirHid {
                 return;
             }
 
+            // Drain any stale HID IN packets before probing CMD_GET_DISP_MODE (0x0007)
+            byte[] drain = new byte[64];
+            for (int d = 0; d < 4; d++) {
+                if (conn.bulkTransfer(epIn, drain, drain.length, 25) <= 0) break;
+            }
             // Probe with read-only CMD_GET_DISP_MODE (0x0007) to lock onto the exact firmware framing
             // and avoid bouncing DP if the glasses are already in the requested mode.
             boolean useAdler = true;

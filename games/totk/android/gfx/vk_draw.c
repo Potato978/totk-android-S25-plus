@@ -9502,7 +9502,7 @@ static void *presenter(void *arg) {
                      * Display transform * inverse(hint) can then be identity. */
                     ARect src = {0, 0, (int32_t)g_ahb[i].w, (int32_t)g_ahb[i].h};
                     ARect dst = {0, 0, (int32_t)pw, (int32_t)ph};
-                    if (g_pres_guest_output) {
+                    if (g_pres_guest_output && !vk_sbs3d_active()) {
                         vk_present_rect fit=vk_present_guest_display(g_guest_extent_cached ? b->guest_fit :
                             vk_present_guest_fit(b->w,b->h,pw,ph),pw,ph);
                         dst=(ARect){fit.x,fit.y,fit.x+(int32_t)fit.w,fit.y+(int32_t)fit.h};
@@ -10271,8 +10271,10 @@ static void present_window(const tex_t *t, double period, const int crop[4]) {
         if (vk_lag_uniform_private()) vk_ub_touch((uint64_t)(uintptr_t)t->mem,t->L.size); else vk_ub_flush();
         vk_end_rendering_at(VK_PASS_END_PRESENT,3);
         VkCommandBuffer post_cb = vk_cb(); int scope = vk_native_gpu_begin(post_cb,VK_NUI_POST); vk_barrier_all(post_cb);
+        uint32_t post_w = (sbs_full && dw >= 2) ? (uint32_t)(dw / 2) : (uint32_t)dw;
+        uint32_t post_h = (uint32_t)dh;
         if (vk_post_run(post_cb,(unsigned)i,source,post_result ? post.w : vk_tex_width(x,0),post_result ? post.h : vk_tex_height(x,0),cx,cy,w,h,
-                        (uint32_t)dw,(uint32_t)dh,srgb,&post)) {
+                        post_w,post_h,srgb,&post)) {
             post_result = &post; cx = cy = 0; w = post.w; h = post.h;
             g_bound_pipe = VK_NULL_HANDLE; g_dyn_dirty = 1; memset(g_bound_set[0],0,sizeof g_bound_set[0]);
         }
@@ -10291,6 +10293,14 @@ static void present_window(const tex_t *t, double period, const int crop[4]) {
             vk_end_rendering_at(VK_PASS_END_PRESENT, 3);
             VkCommandBuffer sbs_cb = vk_cb();
             vk_barrier_all(sbs_cb);
+            static uint32_t last_sbs_pw, last_sbs_ph, last_sbs_dw, last_sbs_dh;
+            static int last_sbs_full = -1;
+            if (pw != last_sbs_pw || ph != last_sbs_ph || (uint32_t)dw != last_sbs_dw || (uint32_t)dh != last_sbs_dh || sbs_full != last_sbs_full) {
+                fprintf(stderr, "[sbs3d-present] win=%ux%u out=%ux%u rect=(%d,%d %dx%d) src=%ux%u full=%d
+",
+                        pw, ph, ow, oh, dx, dy, dw, dh, src_w, src_h, sbs_full);
+                last_sbs_pw = pw; last_sbs_ph = ph; last_sbs_dw = (uint32_t)dw; last_sbs_dh = (uint32_t)dh; last_sbs_full = sbs_full;
+            }
             if (vk_sbs3d_run(sbs_cb, (unsigned)i, sbs_src, src_w, src_h, cx, cy, w, h,
                              (uint32_t)dw, (uint32_t)dh, srgb, input_is_srgb, &post)) {
                 post_result = &post; cx = cy = 0; w = post.w; h = post.h;
@@ -10302,7 +10312,7 @@ static void present_window(const tex_t *t, double period, const int crop[4]) {
 #ifdef __ANDROID__
     if (pres_ahb_draw(i, t, x, srgb, ow, oh, cx, cy, w, h, dx, dy, dw, dh, post_result, rotation, ubwc,VK_NULL_HANDLE)) { b->zero = 1; goto enqueue; }
 #endif
-    if (g_pres_guest_output && (ow!=pw || oh!=ph)) {
+    if (g_pres_guest_output && !sbs_on && (ow!=pw || oh!=ph)) {
         ow=pw; oh=ph;
         vk_present_rect shown=vk_present_guest_display(guest_fit,pw,ph);
         dw=(int32_t)shown.w; dh=(int32_t)shown.h; dx=shown.x; dy=shown.y;
