@@ -312,9 +312,10 @@ public final class TotkActivity extends NativeActivity {
         saves = SaveMirror.Watcher.start(this);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         int given = nativeFeedbackEnabled();   // what start_game gave the game (TOTK_RUMBLE / TOTK_GYRO and the hardware)
-        if (given != 0 && !isFinishing()) feedback = new GameFeedback(this, given);
+        if (!isFinishing()) feedback = new GameFeedback(this, given);
         if (!isFinishing()) { try { touchOverlay = new TouchOverlay(this); } catch (Throwable t) { Log.e("TotkGame", "TouchOverlay init failed", t); } }
         if (!isFinishing()) { try { xrBridge = new XrDisplayBridge(this, () -> { if (sbs3dOverlay != null) sbs3dOverlay.onDisplayChanged(); }); sbs3dOverlay = new Sbs3dOverlay(this, xrBridge); } catch (Throwable t) { Log.e("TotkGame", "Sbs3dOverlay/XrDisplayBridge init failed", t); } }
+        if (feedback != null) feedback.setSbsChordCallback(() -> runOnUiThread(() -> { if (sbs3dOverlay != null) sbs3dOverlay.toggleDialog(); }));
         registerCallGuard();
         if (nativeGameDisplayPauseEnabled()) displaySleep = new GameDisplaySleep(this, this::displaySleepChanged);
         if (!updateChecked) {

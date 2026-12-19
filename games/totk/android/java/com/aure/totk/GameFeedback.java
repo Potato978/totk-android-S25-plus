@@ -87,6 +87,7 @@ final class GameFeedback implements SensorEventListener, InputManager.InputDevic
         displays.registerDisplayListener(this, handler);
         handler.post(this::choose);
     }
+    void setSbsChordCallback(Runnable cb) { dsu.setSbsChordCallback(cb); }
     void resume() { handler.post(() -> { resumed = true; choose(); }); }
     void pause() {
         handler.post(() -> { resumed = false; dsu.stop(); stopSensors(); });
@@ -168,7 +169,10 @@ final class GameFeedback implements SensorEventListener, InputManager.InputDevic
             String name = padSensors != null ? sensorName : "this device";
             String gyroSrc = readEnvKey("TOTK_GYRO_SOURCE");
             dsu.setAxisMode(readEnvKey("TOTK_GYRO_DSU_AXIS"));
-            boolean useDsu = !"phone".equals(gyroSrc);
+            boolean dsuPad = !"0".equals(readEnvKey("TOTK_DSU_GAMEPAD"));
+            dsu.setGamepadEnabled(dsuPad);
+            dsu.setSwapFace("1".equals(readEnvKey("TOTK_DSU_SWAP_AB")));
+            boolean useDsu = dsuPad || !"phone".equals(gyroSrc);
             boolean useLocal = !"dsu".equals(gyroSrc);
             if (!resumed) { dsu.stop(); stopSensors(); }
             else {
@@ -176,6 +180,11 @@ final class GameFeedback implements SensorEventListener, InputManager.InputDevic
                 if (!useLocal) stopSensors();
                 else if (sensors == null || !name.equals(sensorSource)) { stopSensors(); startSensors(source, padSensors != null, name); }
             }
+        } else {
+            boolean dsuPad = !"0".equals(readEnvKey("TOTK_DSU_GAMEPAD"));
+            dsu.setGamepadEnabled(dsuPad);
+            dsu.setSwapFace("1".equals(readEnvKey("TOTK_DSU_SWAP_AB")));
+            if (resumed && dsuPad) dsu.start(); else dsu.stop();
         }
     }
     private void startSensors(SensorManager source, boolean controller, String name) {

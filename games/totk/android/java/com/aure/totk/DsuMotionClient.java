@@ -23,7 +23,108 @@ public final class DsuMotionClient {
     private volatile boolean running;
     private volatile long lastPacketMs;
     private volatile String axisMode = "";
+    private volatile boolean gamepadEnabled = true;
+    private volatile boolean swapFace = false;
+    private volatile Runnable sbsChordCallback;
+    private long lastButtonMask = 0L;
+    private boolean lastSticksNonZero = false;
+    private boolean lastSbsChord = false;
     void setAxisMode(String mode) { this.axisMode = mode == null ? "" : mode; }
+    void setGamepadEnabled(boolean enabled) { this.gamepadEnabled = enabled; if (!enabled) releaseGamepad(); }
+    void setSwapFace(boolean swap) { this.swapFace = swap; }
+    void setSbsChordCallback(Runnable cb) { this.sbsChordCallback = cb; }
+
+    private void releaseGamepad() {
+        long held = lastButtonMask;
+        if (held != 0L) {
+            lastButtonMask = 0L;
+            try { TotkActivity.nativeTouchButton(held, false); } catch (Throwable ignored) {}
+        }
+        if (lastSticksNonZero) {
+            lastSticksNonZero = false;
+            try {
+                TotkActivity.nativeTouchStick(0, 0f, 0f);
+                TotkActivity.nativeTouchStick(1, 0f, 0f);
+            } catch (Throwable ignored) {}
+        }
+        lastSbsChord = false;
+    }
+
+    private void processGamepad(ByteBuffer bb) {
+        if (!gamepadEnabled) return;
+        int b1 = bb.get(32) & 0xff;
+        int b2 = bb.get(33) & 0xff;
+        int r2Analog = bb.get(50) & 0xff;
+        int l2Analog = bb.get(51) & 0xff;
+
+        // Cemuhook DSU -> Switch bitmask (matches frontend_android.c / TouchOverlay.java):
+        // SW_A=0, SW_B=1, SW_X=2, SW_Y=3, SW_LS=4, SW_RS=5, SW_L=6, SW_R=7,
+        // SW_ZL=8, SW_ZR=9, SW_PLUS=10, SW_MINUS=11, SW_LEFT=12, SW_UP=13, SW_RIGHT=14, SW_DOWN=15
+        long mask = 0L;
+        if ((b1 & 0x01) != 0) mask |= (1L << 11); // Minus / Share
+        if ((b1 & 0x02) != 0) mask |= (1L << 4);  // L3
+        if ((b1 & 0x04) != 0) mask |= (1L << 5);  // R3
+        if ((b1 & 0x08) != 0) mask |= (1L << 10); // Plus / Options
+        if ((b1 & 0x10) != 0) mask |= (1L << 13); // D-Up
+        if ((b1 & 0x20) != 0) mask |= (1L << 14); // D-Right
+        if ((b1 & 0x40) != 0) mask |= (1L << 15); // D-Down
+        if ((b1 & 0x80) != 0) mask |= (1L << 12); // D-Left
+
+        if ((b2 & 0x01) != 0 || l2Analog > 128) mask |= (1L << 8); // ZL / L2
+        if ((b2 & 0x02) != 0 || r2Analog > 128) mask |= (1L << 9); // ZR / R2
+        if ((b2 & 0x04) != 0) mask |= (1L << 6); // L / L1
+        if ((b2 & 0x08) != 0) mask |= (1L << 7); // R / R1
+
+        boolean north = (b2 & 0x10) != 0; // Triangle / X
+        boolean east  = (b2 & 0x20) != 0; // Circle / A
+        boolean south = (b2 & 0x40) != 0; // Cross / B
+        boolean west  = (b2 & 0x80) != 0; // Square / Y
+        if (swapFace) {
+            if (south) mask |= (1L << 0); // A
+            if (east)  mask |= (1L << 1); // B
+            if (west)  mask |= (1L << 2); // X
+            if (north) mask |= (1L << 3); // Y
+        } else {
+            if (east)  mask |= (1L << 0); // A
+            if (south) mask |= (1L << 1); // B
+            if (north) mask |= (1L << 2); // X
+            if (west)  mask |= (1L << 3); // Y
+        }
+
+        // L3 + R3 chord opens live 3D (SBS) menu even over DSU without Shizuku
+        boolean chord = (mask & ((1L << 4) | (1L << 5))) == ((1L << 4) | (1L << 5));
+        if (chord && !lastSbsChord) {
+            Runnable cb = sbsChordCallback;
+            if (cb != null) cb.run();
+        }
+        lastSbsChord = chord;
+
+        long changed = mask ^ lastButtonMask;
+        if (changed != 0L) {
+            long pressed = changed & mask;
+            long released = changed & ~mask;
+            try {
+                if (pressed != 0L) TotkActivity.nativeTouchButton(pressed, true);
+                if (released != 0L) TotkActivity.nativeTouchButton(released, false);
+            } catch (Throwable ignored) {}
+            lastButtonMask = mask;
+        }
+
+        // Cemuhook sticks: 0..255 (128 center; Y=255 is UP, Y=0 is DOWN).
+        // nativeTouchStick expects Android Y convention (up = -1, down = +1).
+        float lx = ((bb.get(36) & 0xff) - 128) / 127.0f;
+        float ly = (128 - (bb.get(37) & 0xff)) / 127.0f;
+        float rx = ((bb.get(38) & 0xff) - 128) / 127.0f;
+        float ry = (128 - (bb.get(39) & 0xff)) / 127.0f;
+        boolean nonZero = Math.abs(lx) > 0.04f || Math.abs(ly) > 0.04f || Math.abs(rx) > 0.04f || Math.abs(ry) > 0.04f;
+        if (nonZero || lastSticksNonZero) {
+            try {
+                TotkActivity.nativeTouchStick(0, lx, ly);
+                TotkActivity.nativeTouchStick(1, rx, ry);
+            } catch (Throwable ignored) {}
+            lastSticksNonZero = nonZero;
+        }
+    }
     private Thread thread;
     private DatagramSocket socket;
     private boolean reportedLive;
@@ -141,6 +242,7 @@ public final class DsuMotionClient {
                     if (msgType != MSG_CONTROLLER_DATA) continue;
                     int slotState = bb.get(21) & 0xff;
                     if (slotState == 0) continue;
+                    processGamepad(bb);
 
                     // Cemuhook DSU payload (G and deg/s)
                     float dsuAx = bb.getFloat(76);
@@ -177,12 +279,14 @@ public final class DsuMotionClient {
                     if (reportedLive && (SystemClock.elapsedRealtime() - lastPacketMs) > 2000L) {
                         reportedLive = false;
                         Log.i(TAG, "DSU controller motion idle; falling back to device gyro");
+                        releaseGamepad();
                     }
                 } catch (Throwable ignored) {}
             }
         } catch (Throwable failed) {
             Log.w(TAG, "DSU motion client error", failed);
         } finally {
+            releaseGamepad();
             socket = null;
         }
     }
