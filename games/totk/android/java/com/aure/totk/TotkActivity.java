@@ -314,7 +314,19 @@ public final class TotkActivity extends NativeActivity {
         int given = nativeFeedbackEnabled();   // what start_game gave the game (TOTK_RUMBLE / TOTK_GYRO and the hardware)
         if (!isFinishing()) feedback = new GameFeedback(this, given);
         if (!isFinishing()) { try { touchOverlay = new TouchOverlay(this); } catch (Throwable t) { Log.e("TotkGame", "TouchOverlay init failed", t); } }
-        if (!isFinishing()) { try { xrBridge = new XrDisplayBridge(this, () -> { if (sbs3dOverlay != null) sbs3dOverlay.onDisplayChanged(); }); sbs3dOverlay = new Sbs3dOverlay(this, xrBridge); } catch (Throwable t) { Log.e("TotkGame", "Sbs3dOverlay/XrDisplayBridge init failed", t); } }
+        if (!isFinishing()) {
+            try {
+                xrBridge = new XrDisplayBridge(this, new XrDisplayBridge.Listener() {
+                    @Override public void onXrStateChanged() {
+                        if (sbs3dOverlay != null) sbs3dOverlay.onDisplayChanged();
+                    }
+                    @Override public void onXrAttachChanged(boolean attached, int w, int h, boolean isXrealAir) {
+                        if (sbs3dOverlay != null) sbs3dOverlay.onXrAttachChanged(attached, w, h, isXrealAir);
+                    }
+                });
+                sbs3dOverlay = new Sbs3dOverlay(this, xrBridge);
+            } catch (Throwable t) { Log.e("TotkGame", "Sbs3dOverlay/XrDisplayBridge init failed", t); }
+        }
         if (feedback != null) feedback.setSbsChordCallback(() -> runOnUiThread(() -> { if (sbs3dOverlay != null) sbs3dOverlay.toggleDialog(); }));
         registerCallGuard();
         if (nativeGameDisplayPauseEnabled()) displaySleep = new GameDisplaySleep(this, this::displaySleepChanged);

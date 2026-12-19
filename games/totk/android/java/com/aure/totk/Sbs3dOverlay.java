@@ -54,6 +54,9 @@ final class Sbs3dOverlay {
     private int lastActiveMode = MODE_HALF;
     private float depthPct = 40f;
     private float convPct = 35f;
+    private boolean autoSwitchedForXr;
+    private int savedPhoneMode = MODE_OFF;
+    private Runnable dialogRefreshHook;
 
     Sbs3dOverlay(Activity activity, XrDisplayBridge xrBridge) {
         this.activity = activity;
@@ -144,6 +147,38 @@ final class Sbs3dOverlay {
 
     void onDisplayChanged() {
         applyDisplayMode();
+        if (dialog != null && dialog.isShowing() && dialogRefreshHook != null) {
+            dialogRefreshHook.run();
+        }
+    }
+
+    void onXrAttachChanged(boolean attached, int w, int h, boolean isXrealAir) {
+        if (xrBridge == null || !xrBridge.isAutoMode()) return;
+        if (attached) {
+            if (!autoSwitchedForXr) {
+                savedPhoneMode = mode;
+                autoSwitchedForXr = true;
+            }
+            int target = (w >= 3800 || isXrealAir) ? MODE_FULL : MODE_HALF;
+            if (mode != target) {
+                mode = target;
+                lastActiveMode = target;
+                applyLive(false);
+                Toast.makeText(activity,
+                        "XR Glasses: Auto " + MODE_LABELS[mode] + (w >= 3800 ? " (3840x1080)" : ""),
+                        Toast.LENGTH_SHORT).show();
+            }
+        } else if (autoSwitchedForXr) {
+            autoSwitchedForXr = false;
+            if (mode != savedPhoneMode) {
+                mode = savedPhoneMode;
+                applyLive(false);
+                Toast.makeText(activity, "XR Unplugged: Restored " + MODE_LABELS[mode], Toast.LENGTH_SHORT).show();
+            }
+        }
+        if (dialog != null && dialog.isShowing() && dialogRefreshHook != null) {
+            dialogRefreshHook.run();
+        }
     }
 
     void showDialog() {
@@ -169,8 +204,17 @@ final class Sbs3dOverlay {
         dispStatus.setPadding(0, px(4), 0, px(12));
         root.addView(dispStatus);
 
-        // Direct XR Glasses Output (bypasses Samsung DeX)
+        // Direct XR Glasses Output + Auto-SBS (bypasses Samsung DeX, no Shizuku)
+        final Runnable[] refreshXrRef = new Runnable[1];
         if (xrBridge != null) {
+            TextView autoBtn = new TextView(activity);
+            autoBtn.setTextSize(12.5f);
+            autoBtn.setTypeface(Typeface.DEFAULT_BOLD);
+            autoBtn.setGravity(Gravity.CENTER);
+            autoBtn.setPadding(px(10), px(9), px(10), px(9));
+            autoBtn.setFocusable(true);
+            autoBtn.setClickable(true);
+
             TextView xrBtn = new TextView(activity);
             xrBtn.setTextSize(13f);
             xrBtn.setTypeface(Typeface.DEFAULT_BOLD);
@@ -178,7 +222,19 @@ final class Sbs3dOverlay {
             xrBtn.setPadding(px(10), px(10), px(10), px(10));
             xrBtn.setFocusable(true);
             xrBtn.setClickable(true);
+
             Runnable refreshXr = () -> {
+                boolean autoOn = xrBridge.isAutoMode();
+                autoBtn.setText(autoOn
+                        ? "Auto XR Full-SBS on Plug-In: ON (XREAL Air 2)"
+                        : "Auto XR Full-SBS on Plug-In: OFF");
+                autoBtn.setTextColor(autoOn ? Color.WHITE : 0xFFB0BEC5);
+                GradientDrawable abg = new GradientDrawable();
+                abg.setCornerRadius(px(8));
+                abg.setColor(autoOn ? 0xFF00695C : 0xFF1B2430);
+                abg.setStroke(px(1), autoOn ? 0xFF4DB6AC : 0xFF37474F);
+                autoBtn.setBackground(abg);
+
                 boolean active = xrBridge.isEnabled();
                 boolean hasExt = xrBridge.findExternalDisplay() != null;
                 xrBtn.setText(active
@@ -192,11 +248,21 @@ final class Sbs3dOverlay {
                 xrBtn.setBackground(bg);
                 dispStatus.setText(describeDisplay());
             };
+            refreshXrRef[0] = refreshXr;
+            autoBtn.setOnClickListener(v -> {
+                xrBridge.setAutoMode(!xrBridge.isAutoMode());
+                refreshXr.run();
+            });
             xrBtn.setOnClickListener(v -> {
                 xrBridge.setEnabled(!xrBridge.isEnabled());
                 refreshXr.run();
             });
             refreshXr.run();
+            LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            alp.bottomMargin = px(8);
+            root.addView(autoBtn, alp);
+
             LinearLayout.LayoutParams xlp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             xlp.bottomMargin = px(12);
@@ -241,7 +307,11 @@ final class Sbs3dOverlay {
             btn.setOnClickListener(v -> {
                 mode = idx;
                 if (mode != MODE_OFF) lastActiveMode = mode;
-                refreshModes.run();
+                dialogRefreshHook = () -> {
+            refreshModes.run();
+            if (refreshXrRef[0] != null) refreshXrRef[0].run();
+        };
+        dialogRefreshHook.run();
                 applyLive(true);
             });
             LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);

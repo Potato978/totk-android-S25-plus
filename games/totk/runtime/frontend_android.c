@@ -2591,17 +2591,16 @@ static int g_ext_display_id = -1;
 
 void runtime_android_external_surface(JNIEnv *env, jclass cls, jobject surface, jint display_id) {
     (void)cls;
-    if (g_ext_window) {
-        ANativeWindow_release(g_ext_window);
-        g_ext_window = NULL;
-        g_ext_display_id = -1;
-    }
+    ANativeWindow *old_ext = g_ext_window;
+    g_ext_window = NULL;
+    g_ext_display_id = -1;
     if (surface) {
         ANativeWindow *ext = ANativeWindow_fromSurface(env, surface);
         if (ext) {
             g_ext_window = ext;
             g_ext_display_id = (int)display_id;
             g_window_epoch = vk_window_set(g_ext_window, NULL, g_ext_display_id);
+            if (old_ext) ANativeWindow_release(old_ext);
             fprintf(stderr, "[xr-display] hooked Vulkan presenter directly to external display %d\n", g_ext_display_id);
             return;
         }
@@ -2610,8 +2609,9 @@ void runtime_android_external_surface(JNIEnv *env, jclass cls, jobject surface, 
         g_window_epoch = vk_window_set(g_window, g_surface_parent_window, g_window_display_id);
         fprintf(stderr, "[xr-display] restored Vulkan presenter to main phone display\n");
     } else {
-        if (!g_ext_window) (void)vk_window_set(NULL, NULL, -1);
+        (void)vk_window_set(NULL, NULL, -1);
     }
+    if (old_ext) ANativeWindow_release(old_ext);
 }
 
 static void window_clear(ANativeActivity *a) {
