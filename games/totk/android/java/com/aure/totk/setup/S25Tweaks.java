@@ -67,10 +67,10 @@ final class S25Tweaks {
                 "Automatically pauses the game and flushes saves when a phone call rings in DeX, then restores focus after",
                 new String[]{"On (Default)", "Off"},
                 new String[]{"", "0"}));
-        entries.add(new Entry("TOTK_DSU_GAMEPAD", "JoyCon2Android DSU Buttons & Sticks (No Shizuku)",
-                "Reads Joy-Con 2 buttons, sticks, triggers & gyro directly over DSU UDP 127.0.0.1:26760 without Shizuku",
-                new String[]{"On (Default)", "Off (Motion Only)"},
-                new String[]{"", "0"}));
+        entries.add(new Entry("TOTK_DSU_GAMEPAD", "DSU Buttons & Sticks (Shizuku Recommended)",
+                "Off (Default): use Shizuku / native Android for buttons & sticks and DSU Wi-Fi/UDP for gyro only",
+                new String[]{"Off — Motion Only (Default)", "On (DSU Buttons & Sticks)"},
+                new String[]{"", "1"}));
         entries.add(new Entry("TOTK_DSU_SWAP_AB", "DSU Face Button Layout (A/B & X/Y)",
                 "Swap A/B and X/Y if JoyCon2Android sends Xbox layout instead of Nintendo layout",
                 new String[]{"Nintendo (Default)", "Swapped (Xbox)"},

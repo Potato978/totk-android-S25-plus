@@ -23,7 +23,7 @@ public final class DsuMotionClient {
     private volatile boolean running;
     private volatile long lastPacketMs;
     private volatile String axisMode = "";
-    private volatile boolean gamepadEnabled = true;
+    private volatile boolean gamepadEnabled = false;
     private volatile boolean swapFace = false;
     private volatile Runnable sbsChordCallback;
     private long lastButtonMask = 0L;

@@ -169,7 +169,7 @@ final class GameFeedback implements SensorEventListener, InputManager.InputDevic
             String name = padSensors != null ? sensorName : "this device";
             String gyroSrc = readEnvKey("TOTK_GYRO_SOURCE");
             dsu.setAxisMode(readEnvKey("TOTK_GYRO_DSU_AXIS"));
-            boolean dsuPad = !"0".equals(readEnvKey("TOTK_DSU_GAMEPAD"));
+            boolean dsuPad = "1".equals(readEnvKey("TOTK_DSU_GAMEPAD"));
             dsu.setGamepadEnabled(dsuPad);
             dsu.setSwapFace("1".equals(readEnvKey("TOTK_DSU_SWAP_AB")));
             boolean useDsu = dsuPad || !"phone".equals(gyroSrc);
@@ -181,7 +181,7 @@ final class GameFeedback implements SensorEventListener, InputManager.InputDevic
                 else if (sensors == null || !name.equals(sensorSource)) { stopSensors(); startSensors(source, padSensors != null, name); }
             }
         } else {
-            boolean dsuPad = !"0".equals(readEnvKey("TOTK_DSU_GAMEPAD"));
+            boolean dsuPad = "1".equals(readEnvKey("TOTK_DSU_GAMEPAD"));
             dsu.setGamepadEnabled(dsuPad);
             dsu.setSwapFace("1".equals(readEnvKey("TOTK_DSU_SWAP_AB")));
             if (resumed && dsuPad) dsu.start(); else dsu.stop();

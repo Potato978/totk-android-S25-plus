@@ -55,6 +55,7 @@ typedef struct {
 typedef struct {
     uint64_t sub;
     uint64_t addr;
+    uint64_t size;
     uint64_t hash;
     int parity;
     int is_cam;
@@ -113,10 +114,14 @@ static struct {
     VkFormat last_color_fmt;
     uint32_t last_color_w, last_color_h;
     unsigned last_color_level, last_color_layer;
-    /* Auto-discovered invP & invVP float offsets inside TotK's 2368-byte camera UBO */
+    /* Auto-discovered secondary camera matrices & camPos inside TotK's camera UBO */
     int inv_mat_scanned;
-    int inv_p_count, inv_p_offs[4];
-    int inv_vp_count, inv_vp_offs[4];
+    uint64_t inv_mat_size;
+    int inv_p_count, inv_p_offs[6], inv_p_trans[6];
+    int inv_vp_count, inv_vp_offs[6], inv_vp_trans[6];
+    int sec_p_count, sec_p_offs[4];
+    int sec_vp_count, sec_vp_offs[4];
+    int sec_pos_count, sec_pos_offs[8];
     sbs_cam_cache cam_cache[SBS_CAM_CACHE];
     unsigned cam_cache_next;
 } S3D;
@@ -733,15 +738,39 @@ static int sbs_mat4_inv(const double m[16], double inv[16]) {
     return 1;
 }
 
-static int sbs_mat4_is_inv(const float *cand, const double orig[16]) {
+static int sbs_mat4_is_inv(const float *cand, const double orig[16], int transposed) {
     for (int i = 0; i < 16; i++) if (!isfinite(cand[i])) return 0;
     for (int r = 0; r < 4; r++) {
         for (int c = 0; c < 4; c++) {
             double s = 0.0;
-            for (int k = 0; k < 4; k++) s += (double)cand[r * 4 + k] * orig[k * 4 + c];
+            for (int k = 0; k < 4; k++) {
+                double cv = transposed ? (double)cand[k * 4 + r] : (double)cand[r * 4 + k];
+                s += cv * orig[k * 4 + c];
+            }
             double expect = (r == c) ? 1.0 : 0.0;
-            if (fabs(s - expect) > 2e-2) return 0;
+            if (fabs(s - expect) > 3e-2) return 0;
         }
+    }
+    return 1;
+}
+
+static int sbs_mat4_is_similar_p(const float *cand, const double orig_p[16]) {
+    for (int i = 0; i < 16; i++) if (!isfinite(cand[i])) return 0;
+    /* Same focal lengths (P0, P5) and perspective W-row (P14), allowing TAA subpixel jitter diff in P2/P6 */
+    if (fabs((double)cand[0] - orig_p[0]) > 1e-3 || fabs((double)cand[5] - orig_p[5]) > 1e-3) return 0;
+    if (fabs((double)cand[14] - orig_p[14]) > 1e-3) return 0;
+    if (fabs(cand[1]) > 1e-4 || fabs(cand[3]) > 1e-4 || fabs(cand[4]) > 1e-4 || fabs(cand[7]) > 1e-4 ||
+        fabs(cand[12]) > 1e-4 || fabs(cand[13]) > 1e-4 || fabs(cand[15]) > 1e-4) return 0;
+    if (fabs((double)cand[2] - orig_p[2]) > 0.05 || fabs((double)cand[6] - orig_p[6]) > 0.05) return 0;
+    return 1;
+}
+
+static int sbs_mat4_is_similar_vp(const float *cand, const double orig_vp[16]) {
+    for (int i = 0; i < 16; i++) if (!isfinite(cand[i])) return 0;
+    for (int i = 0; i < 16; i++) {
+        double diff = fabs((double)cand[i] - orig_vp[i]);
+        double tol = 0.02 * (1.0 + fabs(orig_vp[i]));
+        if (diff > tol) return 0;
     }
     return 1;
 }
@@ -786,16 +815,16 @@ static int sbs_is_scene_camera(const float cam[84]) {
 
 int vk_sbs3d_dualcam_ubo(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out,
                          int is_record, int is_shadow_pass) {
-    if (!vk_sbs3d_dualcam_active() || !addr || size != 2368 || !out) return 0;
+    if (!vk_sbs3d_dualcam_active() || !addr || size < 336 || size > 4096 || !out) return 0;
     /* Center-Camera Shadow Lock (default ON): let the un-shifted center camera control all
      * depth-only shadow map passes so Left & Right eyes never get divergent shrine/world shadows! */
     if (is_shadow_pass && !(vk_sbs3d_flags() & VK_SBS3D_FLAG_SHADOW_PER_EYE)) return 0;
     VkBuffer resolved_b; uint64_t resolved_off, avail;
-    if (!vk_resolve_for(addr, 1, &resolved_b, &resolved_off, &avail, VK_LOOKUP_UBO) || avail < 2368) return 0;
+    if (!vk_resolve_for(addr, 1, &resolved_b, &resolved_off, &avail, VK_LOOKUP_UBO) || avail < size) return 0;
 
-    uint8_t raw[2368];
-    if (is_record) vk_ub_read_record(addr, raw, 2368);
-    else vk_ub_read(addr, raw, 2368);
+    uint8_t raw[4096];
+    if (is_record) vk_ub_read_record(addr, raw, (size_t)size);
+    else vk_ub_read(addr, raw, (size_t)size);
 
     uint32_t dbits = atomic_load_explicit(&S3D.depth_bits, memory_order_relaxed);
     uint32_t cbits = atomic_load_explicit(&S3D.conv_bits, memory_order_relaxed);
@@ -810,7 +839,7 @@ int vk_sbs3d_dualcam_ubo(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *o
 
     for (unsigned i = 0; i < SBS_CAM_CACHE; i++) {
         sbs_cam_cache *e = &S3D.cam_cache[i];
-        if (e->sub == sub && e->addr == addr && e->hash == h && e->parity == parity) {
+        if (e->sub == sub && e->addr == addr && e->size == size && e->hash == h && e->parity == parity) {
             if (!e->is_cam) return 0;
             *out = e->desc;
             S3D.dualcam_patched = 1;
@@ -823,6 +852,7 @@ int vk_sbs3d_dualcam_ubo(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *o
     sbs_cam_cache *slot = &S3D.cam_cache[S3D.cam_cache_next++ % SBS_CAM_CACHE];
     slot->sub = sub;
     slot->addr = addr;
+    slot->size = size;
     slot->hash = h;
     slot->parity = parity;
     slot->is_cam = is_cam;
@@ -862,9 +892,10 @@ int vk_sbs3d_dualcam_ubo(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *o
     double sx = (p0 >= 0.0) ? 1.0 : -1.0;
     double delta = eye_sign * half_ipd * sx;
 
-    uint8_t patched[2368];
-    memcpy(patched, raw, 2368);
+    uint8_t patched[4096];
+    memcpy(patched, raw, (size_t)size);
     float *f = (float *)patched;
+    int nfloats = (int)(size / 4u);
 
     /* 1. Shift view matrix horizontally in camera space: V'[0][3] = V[0][3] - delta */
     double v[16] = {0};
@@ -904,9 +935,10 @@ int vk_sbs3d_dualcam_ubo(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *o
         }
     }
 
-    /* 5. Sync inv(P') & inv(VP') inside the 2368-byte camera UBO so volumetric Castle Gloom,
-     *    fog, god rays, and screen-space shadows reconstruct exact world positions per eye! */
-    if (!((int)fbits & VK_SBS3D_FLAG_NO_INV_MAT_SYNC)) {
+    /* 5. Sync inv(P'), inv(VP') (row-major & transposed), unjittered P/VP copies, and secondary
+     *    camPos copies inside the camera UBO so deferred cel-shading, normal-based toon shadows,
+     *    SSAO, screen-space shadows, and volumetric Castle Gloom reconstruct exact per-eye positions! */
+    if (!((int)fbits & VK_SBS3D_FLAG_NO_INV_MAT_SYNC) && nfloats > 84) {
         double orig_p[16], orig_vp[16], inv_p_new[16], inv_vp_new[16];
         for (int i = 0; i < 16; i++) {
             orig_p[i]  = (double)cam[28 + i];
@@ -914,41 +946,92 @@ int vk_sbs3d_dualcam_ubo(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *o
         }
         int have_inv_p  = sbs_mat4_inv(pm, inv_p_new);
         int have_inv_vp = sbs_mat4_inv(vp_new, inv_vp_new);
-        if (!S3D.inv_mat_scanned) {
+        double cx = (double)cam[47], cy = (double)cam[51], cz = (double)cam[55];
+        int valid_pos = (cx * cx + cy * cy + cz * cz) > 1.0;
+        if (!S3D.inv_mat_scanned || size > S3D.inv_mat_size) {
             S3D.inv_mat_scanned = 1;
-            S3D.inv_p_count = S3D.inv_vp_count = 0;
-            for (int off = 56; off + 16 <= 592; off += 4) {
-                if (S3D.inv_p_count < 4 && sbs_mat4_is_inv(cam + off, orig_p)) {
-                    S3D.inv_p_offs[S3D.inv_p_count++] = off;
-                } else if (S3D.inv_vp_count < 4 && sbs_mat4_is_inv(cam + off, orig_vp)) {
-                    S3D.inv_vp_offs[S3D.inv_vp_count++] = off;
+            S3D.inv_mat_size = size;
+            S3D.inv_p_count = S3D.inv_vp_count = S3D.sec_p_count = S3D.sec_vp_count = S3D.sec_pos_count = 0;
+            for (int off = 56; off + 16 <= nfloats; off += 4) {
+                if (S3D.inv_p_count < 6 && sbs_mat4_is_inv(cam + off, orig_p, 0)) {
+                    S3D.inv_p_offs[S3D.inv_p_count] = off; S3D.inv_p_trans[S3D.inv_p_count++] = 0;
+                } else if (S3D.inv_p_count < 6 && sbs_mat4_is_inv(cam + off, orig_p, 1)) {
+                    S3D.inv_p_offs[S3D.inv_p_count] = off; S3D.inv_p_trans[S3D.inv_p_count++] = 1;
+                } else if (S3D.inv_vp_count < 6 && sbs_mat4_is_inv(cam + off, orig_vp, 0)) {
+                    S3D.inv_vp_offs[S3D.inv_vp_count] = off; S3D.inv_vp_trans[S3D.inv_vp_count++] = 0;
+                } else if (S3D.inv_vp_count < 6 && sbs_mat4_is_inv(cam + off, orig_vp, 1)) {
+                    S3D.inv_vp_offs[S3D.inv_vp_count] = off; S3D.inv_vp_trans[S3D.inv_vp_count++] = 1;
+                } else if (S3D.sec_p_count < 4 && sbs_mat4_is_similar_p(cam + off, orig_p)) {
+                    S3D.sec_p_offs[S3D.sec_p_count++] = off;
+                } else if (S3D.sec_vp_count < 4 && sbs_mat4_is_similar_vp(cam + off, orig_vp)) {
+                    S3D.sec_vp_offs[S3D.sec_vp_count++] = off;
                 }
             }
-            LOGV("[sbs3d-dualcam] auto-detected %d invP + %d invVP matrices in 2368B camera UBO",
-                 S3D.inv_p_count, S3D.inv_vp_count);
+            if (valid_pos) {
+                for (int off = 56; off + 3 <= nfloats; off += 4) {
+                    if (S3D.sec_pos_count >= 8) break;
+                    if (fabs((double)cam[off] - cx) < 1e-3 &&
+                        fabs((double)cam[off + 1] - cy) < 1e-3 &&
+                        fabs((double)cam[off + 2] - cz) < 1e-3) {
+                        S3D.sec_pos_offs[S3D.sec_pos_count++] = off;
+                    }
+                }
+            }
+            LOGV("[sbs3d-dualcam] UBO(%lluB) auto-sync: %d invP, %d invVP, %d P2, %d VP2, %d camPos",
+                 (unsigned long long)size, S3D.inv_p_count, S3D.inv_vp_count,
+                 S3D.sec_p_count, S3D.sec_vp_count, S3D.sec_pos_count);
         }
         if (have_inv_p) {
             for (int idx = 0; idx < S3D.inv_p_count; idx++) {
-                int off = S3D.inv_p_offs[idx];
-                if (sbs_mat4_is_inv(cam + off, orig_p)) {
-                    for (int i = 0; i < 16; i++) f[off + i] = (float)inv_p_new[i];
+                int off = S3D.inv_p_offs[idx], tr = S3D.inv_p_trans[idx];
+                if (off + 16 <= nfloats && sbs_mat4_is_inv(cam + off, orig_p, tr)) {
+                    for (int r = 0; r < 4; r++)
+                        for (int c = 0; c < 4; c++)
+                            f[off + r * 4 + c] = (float)(tr ? inv_p_new[c * 4 + r] : inv_p_new[r * 4 + c]);
                 }
             }
         }
         if (have_inv_vp) {
             for (int idx = 0; idx < S3D.inv_vp_count; idx++) {
-                int off = S3D.inv_vp_offs[idx];
-                if (sbs_mat4_is_inv(cam + off, orig_vp)) {
-                    for (int i = 0; i < 16; i++) f[off + i] = (float)inv_vp_new[i];
+                int off = S3D.inv_vp_offs[idx], tr = S3D.inv_vp_trans[idx];
+                if (off + 16 <= nfloats && sbs_mat4_is_inv(cam + off, orig_vp, tr)) {
+                    for (int r = 0; r < 4; r++)
+                        for (int c = 0; c < 4; c++)
+                            f[off + r * 4 + c] = (float)(tr ? inv_vp_new[c * 4 + r] : inv_vp_new[r * 4 + c]);
+                }
+            }
+        }
+        for (int idx = 0; idx < S3D.sec_p_count; idx++) {
+            int off = S3D.sec_p_offs[idx];
+            if (off + 16 <= nfloats && sbs_mat4_is_similar_p(cam + off, orig_p)) {
+                f[off + 2] = (float)((double)cam[off + 2] + dp2);
+            }
+        }
+        for (int idx = 0; idx < S3D.sec_vp_count; idx++) {
+            int off = S3D.sec_vp_offs[idx];
+            if (off + 16 <= nfloats && sbs_mat4_is_similar_vp(cam + off, orig_vp)) {
+                for (int i = 0; i < 16; i++) f[off + i] = (float)vp_new[i];
+            }
+        }
+        if (valid_pos) {
+            for (int idx = 0; idx < S3D.sec_pos_count; idx++) {
+                int off = S3D.sec_pos_offs[idx];
+                if (off + 3 <= nfloats &&
+                    fabs((double)cam[off] - cx) < 1e-3 &&
+                    fabs((double)cam[off + 1] - cy) < 1e-3 &&
+                    fabs((double)cam[off + 2] - cz) < 1e-3) {
+                    f[off]     = f[47];
+                    f[off + 1] = f[51];
+                    f[off + 2] = f[55];
                 }
             }
         }
     }
 
     VkBuffer tb; VkDeviceSize to;
-    uint8_t *dst = vk_transient(2368, V.props.limits.minUniformBufferOffsetAlignment, &tb, &to);
-    memcpy(dst, patched, 2368);
-    slot->desc = (VkDescriptorBufferInfo){tb, to, 2368};
+    uint8_t *dst = vk_transient((size_t)size, V.props.limits.minUniformBufferOffsetAlignment, &tb, &to);
+    memcpy(dst, patched, (size_t)size);
+    slot->desc = (VkDescriptorBufferInfo){tb, to, size};
     *out = slot->desc;
     S3D.dualcam_patched = 1;
 
