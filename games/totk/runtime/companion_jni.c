@@ -204,19 +204,21 @@ static jboolean JNICALL native_action(JNIEnv *env, jclass cls, jint kind, jint a
 }
 
 extern void runtime_android_external_surface(JNIEnv *env, jclass cls, jobject surface, jint display_id);
-extern void vk_sbs3d_set(int mode, float depth_pct, float conv_pct) __attribute__((weak));
-extern void vk_sbs3d_get(int *mode, float *depth_pct, float *conv_pct) __attribute__((weak));
-static void native_set_sbs3d(JNIEnv *env, jclass cls, jint mode, jfloat depth_pct, jfloat conv_pct) {
+extern void vk_sbs3d_set(int mode, float depth_pct, float conv_pct, int engine) __attribute__((weak));
+extern void vk_sbs3d_get(int *mode, float *depth_pct, float *conv_pct, int *engine) __attribute__((weak));
+static void native_set_sbs3d(JNIEnv *env, jclass cls, jint mode, jfloat depth_pct, jfloat conv_pct, jint engine) {
     (void)env; (void)cls;
-    if (vk_sbs3d_set) vk_sbs3d_set((int)mode, (float)depth_pct, (float)conv_pct);
+    if (vk_sbs3d_set) vk_sbs3d_set((int)mode, (float)depth_pct, (float)conv_pct, (int)engine);
 }
 static void native_get_sbs3d(JNIEnv *env, jclass cls, jfloatArray out) {
     (void)cls;
     if (!out) return;
-    int mode = 0; float depth = 40.0f, conv = 35.0f;
-    if (vk_sbs3d_get) vk_sbs3d_get(&mode, &depth, &conv);
-    jfloat vals[3] = {(jfloat)mode, (jfloat)depth, (jfloat)conv};
-    (*env)->SetFloatArrayRegion(env, out, 0, 3, vals);
+    int mode = 0, engine = 0; float depth = 40.0f, conv = 35.0f;
+    if (vk_sbs3d_get) vk_sbs3d_get(&mode, &depth, &conv, &engine);
+    jsize len = (*env)->GetArrayLength(env, out);
+    jfloat vals[4] = {(jfloat)mode, (jfloat)depth, (jfloat)conv, (jfloat)engine};
+    jsize n = len < 4 ? len : 4;
+    if (n > 0) (*env)->SetFloatArrayRegion(env, out, 0, n, vals);
 }
 
 __attribute__((visibility("default"))) jint JNI_OnLoad(JavaVM *vm, void *reserved) {
@@ -258,7 +260,7 @@ __attribute__((visibility("default"))) jint JNI_OnLoad(JavaVM *vm, void *reserve
             {"nativeFeedbackEnabled", "()I", (void *)runtime_android_feedback_enabled},
             {"nativeTouchButton", "(JZ)V", (void *)runtime_android_touch_button},
             {"nativeTouchStick", "(IFF)V", (void *)runtime_android_touch_stick},
-            {"nativeSetSbs3d", "(IFF)V", (void *)native_set_sbs3d},
+            {"nativeSetSbs3d", "(IFFI)V", (void *)native_set_sbs3d},
             {"nativeGetSbs3d", "([F)V", (void *)native_get_sbs3d},
             {"nativeSetExternalSurface", "(Landroid/view/Surface;I)V", (void *)runtime_android_external_surface},
         };

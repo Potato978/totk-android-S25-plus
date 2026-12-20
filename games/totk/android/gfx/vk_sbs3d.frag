@@ -2,14 +2,19 @@
 layout(set = 0, binding = 0) uniform sampler2D final_tex;
 layout(set = 0, binding = 1) uniform sampler2D scene3d_tex;
 layout(set = 0, binding = 2) uniform sampler2D depth_tex;
+layout(set = 0, binding = 3) uniform sampler2D other_eye_tex;
 
 layout(push_constant) uniform SbsParams {
-    vec4 uv_rect;    // xy = crop origin in final_tex, zw = crop size in final_tex
-    vec4 depth_rect; // xy = active DRS depth UV scale (vp_w/tex_w, vp_h/tex_h), zw = scene3d texel size
-    float sep;       // horizontal stereo separation in UV units (0.0 .. 0.045)
-    float conv;      // convergence plane (0.0 .. 1.0)
-    float has_depth; // 1.0 when 3D depth snapshot is valid
-    float has_hud;   // 1.0 when pre-UI 3D color snapshot is valid
+    vec4 uv_rect;      // xy = crop origin in final_tex, zw = crop size in final_tex
+    vec4 depth_rect;   // xy = active DRS depth UV scale (vp_w/tex_w, vp_h/tex_h), zw = scene3d texel size
+    float sep;         // horizontal stereo separation in UV units (0.0 .. 0.022)
+    float conv;        // convergence plane (0.0 .. 1.0)
+    float has_depth;   // 1.0 when 3D depth snapshot is valid
+    float has_hud;     // 1.0 when pre-UI 3D color snapshot is valid
+    float dual_cam;    // 1.0 when Dual-Camera (AFR) stereo pair is ready
+    float dual_parity; // 0.0 = current frame is Left eye, 1.0 = current frame is Right eye
+    float _pad0;
+    float _pad1;
 } P;
 
 layout(location = 0) in vec2 uv;
@@ -47,9 +52,9 @@ void main() {
 
     vec3 final_rgb = textureLod(final_tex, src_uv, 0.0).rgb;
 
-    // Detect 2D UI/HUD pixels cleanly by checking if final_rgb falls outside the 5-tap
-    // color neighborhood of the pre-UI 3D snapshot (both sampled in identical sRGB/UNORM space).
-    // Neighborhood clamping prevents SGSR1/FSR1 edge sharpening from falsely triggering HUD detection.
+    // Detect 2D UI/HUD (including semi-transparent grey dialogue boxes) by comparing final_rgb
+    // against the 5-tap color neighborhood of the pre-UI 3D snapshot.
+    // The 5-tap box absorbs SGSR1/FSR1 edge sharpening while keeping low-alpha overlays cleanly on top.
     float hud_alpha = 0.0;
     if (P.has_hud > 0.5) {
         vec2 tx = P.depth_rect.zw;
@@ -58,16 +63,31 @@ void main() {
         vec3 s2 = textureLod(scene3d_tex, clamp(eye_uv + vec2( tx.x, 0.0), vec2(0.0), vec2(1.0)), 0.0).rgb;
         vec3 s3 = textureLod(scene3d_tex, clamp(eye_uv + vec2(0.0, -tx.y), vec2(0.0), vec2(1.0)), 0.0).rgb;
         vec3 s4 = textureLod(scene3d_tex, clamp(eye_uv + vec2(0.0,  tx.y), vec2(0.0), vec2(1.0)), 0.0).rgb;
-        vec3 mn = min(c0, min(min(s1, s2), min(s3, s4)));
-        vec3 mx = max(c0, max(max(s1, s2), max(s3, s4)));
+        vec3 mn = min(c0, min(min(s1, s2), min(s3, s4))) - vec3(0.012);
+        vec3 mx = max(c0, max(max(s1, s2), max(s3, s4))) + vec3(0.012);
         vec3 clamped = clamp(final_rgb, mn, mx);
         vec3 diff = abs(final_rgb - clamped);
         float delta = max(diff.r, max(diff.g, diff.b));
-        hud_alpha = smoothstep(0.08, 0.20, delta);
+        hud_alpha = smoothstep(0.018, 0.055, delta);
         if (hud_alpha >= 0.99) {
             colour = vec4(final_rgb, 1.0);
             return;
         }
+    }
+
+    // Dual-Camera (AFR) stereo mode: compose genuine Left & Right camera eye buffers
+    // with zero disocclusion blur or reprojection artifacts, keeping the 2D HUD un-warped on top.
+    if (P.dual_cam > 0.5) {
+        bool is_right_half = (uv.x >= 0.5);
+        bool current_is_right = (P.dual_parity > 0.5);
+        vec3 scene_rgb;
+        if (is_right_half == current_is_right) {
+            scene_rgb = (P.has_hud > 0.5) ? textureLod(scene3d_tex, eye_uv, 0.0).rgb : final_rgb;
+        } else {
+            scene_rgb = textureLod(other_eye_tex, eye_uv, 0.0).rgb;
+        }
+        colour = vec4(mix(scene_rgb, final_rgb, hud_alpha), 1.0);
+        return;
     }
 
     // Fallback (menus, loading screens, or depth=0): clean zero-parallax SBS view
@@ -76,51 +96,67 @@ void main() {
         return;
     }
 
-    // Reverse-reprojection search along the horizontal epipolar line (SuperDepth3D-style).
-    // For output pixel eye_uv.x, a source pixel at x_s projects to x_s - eye_sign * disp(x_s).
-    float min_disp = -P.conv * P.sep;
+    // Continuous foreground-to-background heightfield raymarch along the epipolar line.
+    // We solve f(d) = disp(x + eye_sign * d) - d = 0 from d = max_disp down to min_disp.
+    // - True surface hit: smooth crossing (f_prev < 0 -> 0 <= f_curr <= step_d * 1.65),
+    //   refined with linear sub-pixel interpolation (eliminates snapping on camera movement).
+    // - False back-side jump (f_curr > step_d * 1.65): foreground occluder that projected
+    //   elsewhere; skipped so we never draw duplicate/triplet silhouettes.
+    // - Disocclusion hole: filled smoothly from the farthest (minimum-disparity) background sample.
     float max_disp = (1.0 - P.conv) * P.sep;
+    float min_disp = -P.conv * P.sep;
+    const int STEPS = 24;
+    float step_d = (max_disp - min_disp) / float(STEPS);
 
-    float best_closeness = -1.0;
-    float best_u = eye_uv.x;
-    float best_err = 1e9;
+    bool found_hit = false;
+    float hit_d = 0.0;
 
-    float bg_closeness = 2.0;
+    float bg_disp = 1e9;
     float bg_u = eye_uv.x;
 
-    const int STEPS = 12;
-    for (int i = 0; i <= STEPS; i++) {
-        float t = float(i) / float(STEPS);
-        float cand_disp = mix(min_disp, max_disp, t);
-        float cand_u = clamp(eye_uv.x + eye_sign * cand_disp, 0.001, 0.999);
-        float raw_d = sample_depth(vec2(cand_u, eye_uv.y));
-        float close = depth_closeness(raw_d);
-        float actual_disp = (close - P.conv) * P.sep;
-        float proj_u = cand_u - eye_sign * actual_disp;
-        float err = abs(proj_u - eye_uv.x);
+    float d_prev = max_disp;
+    float u_prev = clamp(eye_uv.x + eye_sign * d_prev, 0.001, 0.999);
+    float disp_prev = disparity_at(vec2(u_prev, eye_uv.y));
+    float f_prev = disp_prev - d_prev;
 
-        if (close < bg_closeness) {
-            bg_closeness = close;
-            bg_u = cand_u;
-        }
+    bg_disp = disp_prev;
+    bg_u = u_prev;
 
-        float step_tol = (P.sep / float(STEPS)) * 1.65 + 0.0015;
-        if (err <= step_tol) {
-            if (close > best_closeness + 0.015 || (abs(close - best_closeness) <= 0.015 && err < best_err)) {
-                best_closeness = close;
-                best_u = cand_u;
-                best_err = err;
-            }
-        }
+    if (f_prev >= 0.0 && f_prev <= step_d * 1.65) {
+        found_hit = true;
+        hit_d = d_prev;
     }
 
-    float final_u = (best_closeness >= 0.0) ? best_u : bg_u;
+    for (int i = 1; i <= STEPS; i++) {
+        float d_curr = max_disp - step_d * float(i);
+        float u_curr = clamp(eye_uv.x + eye_sign * d_curr, 0.001, 0.999);
+        float disp_curr = disparity_at(vec2(u_curr, eye_uv.y));
+        float f_curr = disp_curr - d_curr;
 
-    float refine_disp = disparity_at(vec2(final_u, eye_uv.y));
-    float refined_u = clamp(eye_uv.x + eye_sign * refine_disp, 0.001, 0.999);
-    float refined_close = depth_closeness(sample_depth(vec2(refined_u, eye_uv.y)));
-    if (best_closeness >= 0.0 && abs(refined_close - best_closeness) < 0.06) {
-        final_u = refined_u;
+        // Track farthest valid background sample for clean disocclusion fill
+        if (disp_curr < bg_disp) {
+            bg_disp = disp_curr;
+            bg_u = u_curr;
+        }
+
+        // Accept first genuine foreground-to-background zero-crossing (rejecting steep back-side jumps)
+        if (!found_hit && f_prev <= 0.0 && f_curr >= 0.0 && f_curr <= step_d * 1.65) {
+            float alpha = clamp(-f_prev / max(f_curr - f_prev, 1e-6), 0.0, 1.0);
+            hit_d = mix(d_prev, d_curr, alpha);
+            found_hit = true;
+            break;
+        }
+
+        d_prev = d_curr;
+        f_prev = f_curr;
+    }
+
+    float final_u;
+    if (found_hit) {
+        final_u = clamp(eye_uv.x + eye_sign * hit_d, 0.001, 0.999);
+    } else {
+        // Disocclusion gap behind a foreground edge: fill cleanly from farthest background sample
+        final_u = bg_u;
     }
 
     vec2 warped_eye_uv = vec2(final_u, eye_uv.y);

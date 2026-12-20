@@ -1,4 +1,7 @@
-/* Single-pass Depth-Buffer Reprojection Stereoscopic Side-by-Side (SBS) 3D for XR glasses.
+/* Stereoscopic Side-by-Side (SBS) 3D for XR glasses (XREAL Air 2 / One).
+ * Supports two live-switchable 3D engines:
+ *   0 = Depth Reprojection (single-pass heightfield raymarch + un-warped HUD)
+ *   1 = Dual-Camera (AFR real stereo camera UBO stereo pair + un-warped HUD)
  * Zero GPU/CPU overhead when disabled; supports live runtime toggling and tuning via JNI. */
 #pragma once
 #include "vk_int.h"
@@ -11,12 +14,19 @@ enum {
     VK_SBS3D_AUTO = 3
 };
 
+enum {
+    VK_SBS3D_ENGINE_DEPTH   = 0,
+    VK_SBS3D_ENGINE_DUALCAM = 1
+};
+
 void vk_sbs3d_init(void);
 int  vk_sbs3d_mode(void);
 int  vk_sbs3d_active(void);
+int  vk_sbs3d_engine(void);
+int  vk_sbs3d_dualcam_active(void);
 int  vk_sbs3d_is_full(uint32_t win_w, uint32_t win_h);
-void vk_sbs3d_set(int mode, float depth_pct, float conv_pct);
-void vk_sbs3d_get(int *mode, float *depth_pct, float *conv_pct);
+void vk_sbs3d_set(int mode, float depth_pct, float conv_pct, int engine);
+void vk_sbs3d_get(int *mode, float *depth_pct, float *conv_pct, int *engine);
 
 /* Called per frame from vk_draw.c while recording (only when vk_sbs3d_active() != 0). */
 void vk_sbs3d_begin_frame(void);
@@ -26,7 +36,11 @@ void vk_sbs3d_note_depth(VkImage image, VkFormat format, uint32_t w, uint32_t h,
 void vk_sbs3d_capture_pre_ui(VkCommandBuffer cb, VkImage color_img, VkFormat color_fmt,
                              uint32_t color_w, uint32_t color_h, unsigned color_level, unsigned color_layer);
 
-/* Runs the single-pass depth-reprojection + un-warped HUD SBS shader into a per-slot RGBA8 image.
+/* Dual-Camera (AFR) UBO interceptor called from vk_draw.c uniform binding when dualcam is active.
+ * Returns 1 and populates *out with a transient stereo-patched camera UBO if addr is a valid 3D camera. */
+int vk_sbs3d_dualcam_ubo(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out, int is_record);
+
+/* Runs the SBS 3D compositor (Depth Reprojection OR Dual-Camera AFR) + un-warped HUD into a per-slot RGBA8 image.
  * Returns 1 and fills *out on success; returns 0 if SBS 3D is off or unavailable. */
 int vk_sbs3d_run(VkCommandBuffer cb, unsigned slot,
                  VkImageView final_view, uint32_t final_w, uint32_t final_h,

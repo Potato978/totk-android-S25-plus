@@ -15,7 +15,6 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
-import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
@@ -33,8 +32,8 @@ import java.util.Map;
 
 /**
  * Live in-game Stereoscopic Side-by-Side (SBS) 3D overlay & settings dialog for XR glasses
- * (XREAL Air 2 / XREAL One). Toggles Half-SBS / Full-SBS (3840x1080) / Auto-SBS and adjusts
- * Depth (Separation) & Convergence live without restarting the game.
+ * (XREAL Air 2 / XREAL One). Toggles Half-SBS / Full-SBS (3840x1080) / Auto-SBS, switches
+ * between Depth Reprojection and Dual-Camera (AFR) engines, and adjusts Depth & Convergence live.
  */
 final class Sbs3dOverlay {
     static final int MODE_OFF  = 0;
@@ -42,9 +41,14 @@ final class Sbs3dOverlay {
     static final int MODE_FULL = 2;
     static final int MODE_AUTO = 3;
 
+    static final int ENGINE_DEPTH   = 0;
+    static final int ENGINE_DUALCAM = 1;
+
     private static final String PREFS = "totk_sbs3d_prefs";
-    private static final String[] MODE_LABELS = {"Off", "Half-SBS", "Full-SBS", "Auto"};
-    private static final String[] MODE_ENV    = {"", "half", "full", "auto"};
+    private static final String[] MODE_LABELS   = {"Off", "Half-SBS", "Full-SBS", "Auto"};
+    private static final String[] MODE_ENV      = {"", "half", "full", "auto"};
+    private static final String[] ENGINE_LABELS = {"Depth Reproj", "Dual-Camera (AFR)"};
+    private static final String[] ENGINE_ENV    = {"", "dualcam"};
 
     private final Activity activity;
     private final XrDisplayBridge xrBridge;
@@ -57,6 +61,7 @@ final class Sbs3dOverlay {
     private AlertDialog dialog;
 
     private int mode = MODE_OFF;
+    private int engine = ENGINE_DEPTH;
     private int lastActiveMode = MODE_HALF;
     private float depthPct = 40f;
     private float convPct = 35f;
@@ -78,12 +83,13 @@ final class Sbs3dOverlay {
 
     private void loadInitialState() {
         // 1. Read live native state (already initialized from totk.env on startup)
-        float[] nativeVals = new float[]{0f, 40f, 35f};
+        float[] nativeVals = new float[]{0f, 40f, 35f, 0f};
         try {
             TotkActivity.nativeGetSbs3d(nativeVals);
             mode = Math.max(MODE_OFF, Math.min(MODE_AUTO, Math.round(nativeVals[0])));
             depthPct = clamp(nativeVals[1], 0f, 100f);
             convPct = clamp(nativeVals[2], 0f, 100f);
+            engine = (Math.round(nativeVals[3]) == ENGINE_DUALCAM) ? ENGINE_DUALCAM : ENGINE_DEPTH;
         } catch (Throwable ignored) {}
 
         if (mode != MODE_OFF) lastActiveMode = mode;
@@ -98,6 +104,7 @@ final class Sbs3dOverlay {
             mode = Math.max(MODE_OFF, Math.min(MODE_AUTO, sp.getInt("mode", MODE_OFF)));
             depthPct = clamp(sp.getFloat("depth", 40f), 0f, 100f);
             convPct = clamp(sp.getFloat("conv", 35f), 0f, 100f);
+            engine = (sp.getInt("engine", ENGINE_DEPTH) == ENGINE_DUALCAM) ? ENGINE_DUALCAM : ENGINE_DEPTH;
             if (mode != MODE_OFF) lastActiveMode = mode;
         }
     }
@@ -172,13 +179,20 @@ final class Sbs3dOverlay {
         if (pillButton == null) return;
         boolean on = mode != MODE_OFF;
         boolean xr = xrBridge != null && xrBridge.isAttached();
-        String lbl = on ? (mode == MODE_FULL ? "3D FULL" : (mode == MODE_AUTO ? "3D AUTO" : "3D SBS")) : "3D";
+        String lbl;
+        if (!on) {
+            lbl = "3D";
+        } else if (engine == ENGINE_DUALCAM) {
+            lbl = (mode == MODE_FULL) ? "3D CAM+" : "3D CAM";
+        } else {
+            lbl = (mode == MODE_FULL) ? "3D FULL" : (mode == MODE_AUTO ? "3D AUTO" : "3D SBS");
+        }
         pillButton.setText(xr ? ("XR " + lbl) : lbl);
         pillButton.setTextColor(on ? Color.WHITE : 0xCCFFFFFF);
         GradientDrawable bg = new GradientDrawable();
         bg.setCornerRadius(px(12));
-        bg.setColor(on ? 0xCC00838F : 0x66141B24);
-        bg.setStroke(px(1), on ? 0xFF26C6DA : 0x55FFFFFF);
+        bg.setColor(on ? (engine == ENGINE_DUALCAM ? 0xCC1565C0 : 0xCC00838F) : 0x66141B24);
+        bg.setStroke(px(1), on ? (engine == ENGINE_DUALCAM ? 0xFF64B5F6 : 0xFF26C6DA) : 0x55FFFFFF);
         pillButton.setBackground(bg);
         pillButton.setAlpha(on ? 0.85f : 0.45f);
     }
@@ -332,6 +346,22 @@ final class Sbs3dOverlay {
         modeRow.setOrientation(LinearLayout.HORIZONTAL);
         TextView[] modeBtns = new TextView[MODE_LABELS.length];
 
+        // 3D Engine row (Depth Reprojection vs Dual-Camera AFR)
+        TextView engHdr = new TextView(activity);
+        engHdr.setText("3D Engine (Live Switch)");
+        engHdr.setTextColor(0xFFB0BEC5);
+        engHdr.setTextSize(12f);
+        engHdr.setPadding(0, px(12), 0, px(6));
+
+        LinearLayout engRow = new LinearLayout(activity);
+        engRow.setOrientation(LinearLayout.HORIZONTAL);
+        TextView[] engBtns = new TextView[ENGINE_LABELS.length];
+
+        TextView engHint = new TextView(activity);
+        engHint.setTextColor(0xFF90A4AE);
+        engHint.setTextSize(11f);
+        engHint.setPadding(0, px(5), 0, 0);
+
         Runnable refreshModes = () -> {
             for (int i = 0; i < modeBtns.length; i++) {
                 boolean sel = (i == mode);
@@ -342,7 +372,24 @@ final class Sbs3dOverlay {
                 bg.setStroke(px(1), sel ? 0xFF4DD0E1 : 0xFF2E3B4E);
                 modeBtns[i].setBackground(bg);
             }
+            for (int i = 0; i < engBtns.length; i++) {
+                boolean sel = (i == engine);
+                engBtns[i].setTextColor(sel ? Color.WHITE : 0xFFB0BEC5);
+                GradientDrawable bg = new GradientDrawable();
+                bg.setCornerRadius(px(8));
+                bg.setColor(sel ? (i == ENGINE_DUALCAM ? 0xFF1565C0 : 0xFF00838F) : 0xFF1B2430);
+                bg.setStroke(px(1), sel ? (i == ENGINE_DUALCAM ? 0xFF64B5F6 : 0xFF4DD0E1) : 0xFF2E3B4E);
+                engBtns[i].setBackground(bg);
+            }
+            engHint.setText(engine == ENGINE_DUALCAM
+                    ? "Dual-Camera (AFR): true L/R 3D cameras alternating every frame — zero blur or ghosting behind fences/Link, best at 60 fps."
+                    : "Depth Reproj: single-frame heightfield raymarch — zero temporal lag at 30 fps, smooth continuous depth.");
             dispStatus.setText(describeDisplay());
+        };
+
+        dialogRefreshHook = () -> {
+            refreshModes.run();
+            if (refreshXrRef[0] != null) refreshXrRef[0].run();
         };
 
         for (int i = 0; i < MODE_LABELS.length; i++) {
@@ -358,11 +405,7 @@ final class Sbs3dOverlay {
             btn.setOnClickListener(v -> {
                 mode = idx;
                 if (mode != MODE_OFF) lastActiveMode = mode;
-                dialogRefreshHook = () -> {
-            refreshModes.run();
-            if (refreshXrRef[0] != null) refreshXrRef[0].run();
-        };
-        dialogRefreshHook.run();
+                dialogRefreshHook.run();
                 applyLive(true);
             });
             LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
@@ -372,9 +415,33 @@ final class Sbs3dOverlay {
         }
         root.addView(modeRow);
 
+        for (int i = 0; i < ENGINE_LABELS.length; i++) {
+            final int idx = i;
+            TextView btn = new TextView(activity);
+            btn.setText(ENGINE_LABELS[i]);
+            btn.setTextSize(12.5f);
+            btn.setTypeface(Typeface.DEFAULT_BOLD);
+            btn.setGravity(Gravity.CENTER);
+            btn.setPadding(px(8), px(10), px(8), px(10));
+            btn.setFocusable(true);
+            btn.setClickable(true);
+            btn.setOnClickListener(v -> {
+                engine = idx;
+                dialogRefreshHook.run();
+                applyLive(true);
+            });
+            LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) elp.leftMargin = px(8);
+            engRow.addView(btn, elp);
+            engBtns[i] = btn;
+        }
+        root.addView(engHdr);
+        root.addView(engRow);
+        root.addView(engHint);
+
         // Depth / Separation slider
         final TextView depthVal = new TextView(activity);
-        final SeekBar depthBar = buildSliderRow(root, "3D Depth / Separation", depthVal, Math.round(depthPct), val -> {
+        final SeekBar depthBar = buildSliderRow(root, "3D Depth / IPD Separation", depthVal, Math.round(depthPct), val -> {
             depthPct = val;
             depthVal.setText(val + "%");
             applyLive(true);
@@ -389,7 +456,7 @@ final class Sbs3dOverlay {
         });
 
         TextView note = new TextView(activity);
-        note.setText("Tip: Long-press the 3D pill to quick-toggle On/Off, or press L3+R3 on controller. Half-SBS works on any 16:9 screen; Full-SBS uses 3840x1080 on XREAL 3D mode. 2D HUD stays un-warped.");
+        note.setText("Tip: Long-press the 3D pill to quick-toggle On/Off, or press L3+R3 on controller. Both engines keep the 2D HUD un-warped on top.");
         note.setTextColor(0xFF78909C);
         note.setTextSize(11f);
         note.setPadding(0, px(12), 0, px(10));
@@ -577,7 +644,7 @@ final class Sbs3dOverlay {
 
     private void applyLive(boolean save) {
         try {
-            TotkActivity.nativeSetSbs3d(mode, depthPct, convPct);
+            TotkActivity.nativeSetSbs3d(mode, depthPct, convPct, engine);
         } catch (Throwable t) {
             Log.w("TotkSbs3d", "nativeSetSbs3d failed", t);
         }
@@ -588,7 +655,13 @@ final class Sbs3dOverlay {
 
     private void persistSettings() {
         SharedPreferences sp = activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        sp.edit().putInt("mode", mode).putInt("lastActiveMode", lastActiveMode).putFloat("depth", depthPct).putFloat("conv", convPct).apply();
+        sp.edit()
+                .putInt("mode", mode)
+                .putInt("engine", engine)
+                .putInt("lastActiveMode", lastActiveMode)
+                .putFloat("depth", depthPct)
+                .putFloat("conv", convPct)
+                .apply();
 
         // Also persist to <gameDir>/totk.env so settings survive across sessions and match S25Tweaks
         try {
@@ -607,6 +680,8 @@ final class Sbs3dOverlay {
             }
             if (mode == MODE_OFF) map.remove("TOTK_SBS3D");
             else map.put("TOTK_SBS3D", MODE_ENV[mode]);
+            if (engine == ENGINE_DEPTH) map.remove("TOTK_SBS3D_ENGINE");
+            else map.put("TOTK_SBS3D_ENGINE", ENGINE_ENV[engine]);
             map.put("TOTK_SBS3D_DEPTH", String.valueOf(Math.round(depthPct)));
             map.put("TOTK_SBS3D_CONVERGENCE", String.valueOf(Math.round(convPct)));
 
