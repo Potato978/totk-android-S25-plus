@@ -10296,8 +10296,7 @@ static void present_window(const tex_t *t, double period, const int crop[4]) {
             static uint32_t last_sbs_pw, last_sbs_ph, last_sbs_dw, last_sbs_dh;
             static int last_sbs_full = -1;
             if (pw != last_sbs_pw || ph != last_sbs_ph || (uint32_t)dw != last_sbs_dw || (uint32_t)dh != last_sbs_dh || sbs_full != last_sbs_full) {
-                fprintf(stderr, "[sbs3d-present] win=%ux%u out=%ux%u rect=(%d,%d %dx%d) src=%ux%u full=%d
-",
+                fprintf(stderr, "[sbs3d-present] win=%ux%u out=%ux%u rect=(%d,%d %dx%d) src=%ux%u full=%d\n",
                         pw, ph, ow, oh, dx, dy, dw, dh, src_w, src_h, sbs_full);
                 last_sbs_pw = pw; last_sbs_ph = ph; last_sbs_dw = (uint32_t)dw; last_sbs_dh = (uint32_t)dh; last_sbs_full = sbs_full;
             }
