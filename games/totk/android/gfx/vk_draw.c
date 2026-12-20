@@ -1662,6 +1662,11 @@ static int begin_rendering_inner(int draw_tail) {
         PL.depth_clear = (da.imageView && da.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) |
             (sa.imageView && sa.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
     }
+    VkRenderingFragmentShadingRateAttachmentInfoKHR vrs_info;
+    if (nc >= 1 && !R.native && vk_sbs3d_vrs_attachment(cb, R.host_w, R.host_h, &vrs_info)) {
+        vrs_info.pNext = ri.pNext;
+        ri.pNext = &vrs_info;
+    }
     vkCmdBeginRendering(cb, &ri);
     totk_ft_count(FT_COUNT_PASSES, 1);
     R.open = 1; g_bound_pipe = VK_NULL_HANDLE; g_dyn_dirty = 1; g_stat_passes++; R.draws0 = g_stat_draws; pass_inputs_reset(); g_pops.disabled_at_start = S.render_disabled;
@@ -3405,6 +3410,7 @@ static VkClearValue color_value(int fmt_class, const float rgba[4]) {
     return v;
 }
 static void clear_color(const p_clear_color *c) {
+    if (vk_sbs3d_dualpass_skip_ui()) return;
     if (S.render_disabled) { g_pops.clears_skipped++; return; }
     g_pops.clears++; memcpy(g_pops.cc, c->rgba, 16);
     if (c->index < 0 || c->index >= S.rt.n || c->index >= 8 || !S.rt.color[c->index]) { RED(4, "colour clear of target %d, which is not set", c->index); return; }
@@ -3431,6 +3437,7 @@ static void clear_color(const p_clear_color *c) {
 }
 static void clear_ds(const p_clear_ds *c) {
     if (S.render_disabled || !S.has_rt || !S.rt.depth) return;
+    if (vk_sbs3d_dualpass_skip_draw(S.rt.n, S.rt.depth->d.width, S.rt.depth->d.height)) return;
     int sm = c->stencil_mask & 255; if (!c->depth_mask && !sm) return;
     int fmt = S.rt.depth->d.format;
     VkImageAspectFlags as = (c->depth_mask && vk_fmt_has_depth(fmt) ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) | (sm && vk_fmt_has_stencil(fmt) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
@@ -3910,6 +3917,19 @@ static VkResult pipe_create_kind(const pipe_key *k, VkPipelineLayout layout, VkP
             if (owner == part) subset_dyn[dy.dynamicStateCount++] = d;
         }
     }
+    VkPipelineFragmentShadingRateStateCreateInfoKHR fsr = {
+        VK_STRUCTURE_TYPE_PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR,
+        .fragmentSize = {1, 1},
+        .combinerOps = {VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR, VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR}
+    };
+    if (V.has_vrs_attach) {
+        if (part < 0 || part == PL_FRAGMENT || part == PL_OUTPUT)
+            ci.flags |= VK_PIPELINE_CREATE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
+        if (part < 0 || part == PL_FRAGMENT) {
+            fsr.pNext = ci.pNext;
+            ci.pNext = &fsr;
+        }
+    }
     uint64_t t0 = g_hitch_on ? host_now_ns() : 0;
     /* flags=0 cache: Vulkan internally synchronizes creation and concurrent snapshot extraction.
        Do not add a coarse backend lock across compiles. Opt-in pcache overlap telemetry measures interference. */
@@ -4006,7 +4026,9 @@ static VkPipeline pipe_fast_get(pipe_ent *e) {
         e->fast_attempted = 1;
         VkPipelineLibraryCreateInfoKHR libs = {VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR,
             .libraryCount = PL_COUNT, .pLibraries = parts};
-        VkGraphicsPipelineCreateInfo ci = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &libs, .layout = e->layout};
+        VkGraphicsPipelineCreateInfo ci = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &libs,
+            .flags = V.has_vrs_attach ? VK_PIPELINE_CREATE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR : 0,
+            .layout = e->layout};
         uint64_t started = host_now_ns();
         VkPipeline p = VK_NULL_HANDLE;
         VkResult r = vk_pcache_graphics(&ci, &p);
@@ -6048,6 +6070,9 @@ static void draw_inner(const p_draw *dw, const p_draw_idx *di) {
     if (sh[1] && pd_split_match(sh[1]->key)) vk_end_rendering_at(VK_PASS_END_DIAGNOSTIC, 2);
 }
 static void draw(const p_draw *dw, const p_draw_idx *di) {
+    if (vk_sbs3d_dualpass_skip_draw(S.has_rt ? S.rt.n : -1,
+            (S.has_rt && S.rt.depth) ? S.rt.depth->d.width : 0,
+            (S.has_rt && S.rt.depth) ? S.rt.depth->d.height : 0)) return;
     if (__builtin_expect(vk_rec_profile_on, 0)) {
         uint64_t p0 = vk_rec_profile_draw_begin(), before = g_stat_draws;
         draw_inner(dw, di);

@@ -856,6 +856,47 @@ static void vk_init_once(void) {
         exts[ne++] = "VK_EXT_graphics_pipeline_library";
         exts[ne++] = "VK_KHR_pipeline_library";
     }
+    VkPhysicalDeviceFragmentShadingRateFeaturesKHR f_vrs = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR
+    };
+    V.has_vrs_attach = 0; V.vrs_has_4x4 = 0; V.vrs_texel_w = V.vrs_texel_h = 0;
+    if (has_ext("VK_KHR_fragment_shading_rate")) {
+        VkPhysicalDeviceFragmentShadingRateFeaturesKHR qf_vrs = {
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR
+        };
+        VkPhysicalDeviceFeatures2 qf2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &qf_vrs};
+        vkGetPhysicalDeviceFeatures2(V.pd, &qf2);
+        VkPhysicalDeviceFragmentShadingRatePropertiesKHR vrsp = {
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_PROPERTIES_KHR
+        };
+        VkPhysicalDeviceProperties2 qp2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &vrsp};
+        vkGetPhysicalDeviceProperties2(V.pd, &qp2);
+        VkFormatProperties vrs_fp = {0};
+        V.get_format_props(V.pd, VK_FORMAT_R8_UINT, &vrs_fp);
+        int fmt_ok = (vrs_fp.optimalTilingFeatures & VK_FORMAT_FEATURE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR) != 0;
+        if (qf_vrs.attachmentFragmentShadingRate && fmt_ok &&
+            vrsp.minFragmentShadingRateAttachmentTexelSize.width > 0 &&
+            vrsp.minFragmentShadingRateAttachmentTexelSize.height > 0 &&
+            ne < 32) {
+            V.has_vrs_attach = 1;
+            V.vrs_texel_w = vrsp.minFragmentShadingRateAttachmentTexelSize.width;
+            V.vrs_texel_h = vrsp.minFragmentShadingRateAttachmentTexelSize.height;
+            V.vrs_has_4x4 = (vrsp.maxFragmentSize.width >= 4 && vrsp.maxFragmentSize.height >= 4) ? 1 : 0;
+            f_vrs.pipelineFragmentShadingRate = qf_vrs.pipelineFragmentShadingRate ? VK_TRUE : VK_FALSE;
+            f_vrs.primitiveFragmentShadingRate = VK_FALSE;
+            f_vrs.attachmentFragmentShadingRate = VK_TRUE;
+            f_vrs.pNext = f2.pNext;
+            f2.pNext = &f_vrs;
+            exts[ne++] = "VK_KHR_fragment_shading_rate";
+            LOGV("hardware VRS (foveated rendering): enabled, texel=%ux%u, 4x4=%d",
+                 V.vrs_texel_w, V.vrs_texel_h, V.vrs_has_4x4);
+        } else {
+            LOGV("hardware VRS: unavailable (attach=%u fmt=%d texel=%ux%u)",
+                 qf_vrs.attachmentFragmentShadingRate, fmt_ok,
+                 vrsp.minFragmentShadingRateAttachmentTexelSize.width,
+                 vrsp.minFragmentShadingRateAttachmentTexelSize.height);
+        }
+    }
     int calibrated = 0;
     int broken_device_clock = 0;
 #ifdef __ANDROID__

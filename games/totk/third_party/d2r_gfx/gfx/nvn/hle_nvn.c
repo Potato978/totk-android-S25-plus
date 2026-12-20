@@ -2573,8 +2573,7 @@ NVN(nvnQueueSubmitCommands, void, NVNqueue *q, int n, const NVNcommandHandle *h)
 extern int  vk_sbs3d_dualpass_active(void) __attribute__((weak));
 extern void vk_sbs3d_dualpass_begin_eye(int eye) __attribute__((weak));
 extern int  vk_sbs3d_dualpass_need_right(void) __attribute__((weak));
-extern void vk_sub_retain_ucap(int retain) __attribute__((weak));
-extern void vk_sub_free_ucap(void *capv) __attribute__((weak));
+extern void vk_end_rendering(void) __attribute__((weak));
 extern void vk_canvas_frame_end(void) __attribute__((weak));
 #endif
 static void submit_exec(int n, const uint64_t *h, void *ucap, uint64_t guest_ns, uint64_t origin_ticks, uint64_t owner_frame) {
@@ -2597,34 +2596,29 @@ static void submit_exec(int n, const uint64_t *h, void *ucap, uint64_t guest_ns,
 #endif
 #ifdef GPU_VK
     int dualpass = vk_sbs3d_dualpass_active && vk_sbs3d_dualpass_active();
-    if (dualpass) {
-        if (vk_sbs3d_dualpass_begin_eye) vk_sbs3d_dualpass_begin_eye(0);
-        if (ucap && vk_sub_retain_ucap) vk_sub_retain_ucap(1);
-    }
+    if (dualpass && vk_sbs3d_dualpass_begin_eye) vk_sbs3d_dualpass_begin_eye(0);
 #endif
     mtl_sub_begin();
     mtl_sub_snapshot_ubos_cap((const uint64_t *)h, n, ucap);   // TOTK: uniforms as of the submit call (ucap: bytes captured there)
     mtl_sub_index((const uint64_t *)h, n);
     for (int i = 0; i < n; i++) { mtl_exec_rest((const uint64_t *)h + i + 1, n - i - 1); mtl_exec((const uint8_t *)h[i]); }
     mtl_exec_rest(NULL, 0);
-    mtl_sub_commit();
 #ifdef GPU_VK
+    /* Single-Submission Dual-Pass: replay Pass 2 (Right Eye) inside the SAME Vulkan submission & UBO
+       snapshot arena — zero second vkQueueSubmit2, zero second snapshot-arena wait stall, plus Oculus
+       Shadow Reuse on Pass 2 & UI-Once on Pass 1. */
     if (dualpass) {
-        if (vk_sub_retain_ucap) vk_sub_retain_ucap(0);
         if (vk_sbs3d_dualpass_need_right && vk_sbs3d_dualpass_need_right()) {
+            if (vk_end_rendering) vk_end_rendering();
             if (vk_canvas_frame_end) vk_canvas_frame_end();
             if (vk_sbs3d_dualpass_begin_eye) vk_sbs3d_dualpass_begin_eye(1);
-            mtl_sub_begin();
-            mtl_sub_snapshot_ubos_cap((const uint64_t *)h, n, ucap);
-            mtl_sub_index((const uint64_t *)h, n);
             for (int i = 0; i < n; i++) { mtl_exec_rest((const uint64_t *)h + i + 1, n - i - 1); mtl_exec((const uint8_t *)h[i]); }
             mtl_exec_rest(NULL, 0);
-            mtl_sub_commit();
-        } else if (ucap && vk_sub_free_ucap) {
-            vk_sub_free_ucap(ucap);
         }
+        if (vk_sbs3d_dualpass_begin_eye) vk_sbs3d_dualpass_begin_eye(-1);
     }
 #endif
+    mtl_sub_commit();
     atomic_fetch_sub(&dm_submit_busy, 1);
     { static int wl = -1; if (wl < 0) wl = getenv("TOTK_WATCH_ADDR") != NULL; if (wl) LOG("[sub] F%llu end t_us=%llu", (unsigned long long)g_frame_pub, (unsigned long long)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000)); }
     uint64_t dw = now_ns() - t0;

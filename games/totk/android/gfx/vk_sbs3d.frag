@@ -13,8 +13,8 @@ layout(push_constant) uniform SbsParams {
     float has_hud;     // 1.0 when pre-UI 3D color snapshot is valid
     float dual_cam;    // 1.0 when Dual-Camera (AFR or Same-Tick Dual-Pass) stereo pair is ready
     float dual_parity; // 0.0 = current frame is Left eye, 1.0 = current frame is Right eye
-    float foveation;   // 1.0 when Foveated peripheral optimization is enabled
-    float far_2d;      // 1.0 when Unreal-style Far-Distance 2D cutoff (> ~80m) is enabled
+    float foveation;   // 0..4 (0=Off, 1=Low, 2=Med, 3=High, 4=Ultra)
+    float far_2d;      // 0..4 (0=Off, 1=Sky>150m, 2=Far>75m, 3=Mid>35m, 4=Near>18m)
 } P;
 
 layout(location = 0) in vec2 uv;
@@ -38,37 +38,57 @@ float depth_closeness(float raw_d) {
     return pow(norm, 0.75);
 }
 
-float sample_depth(vec2 eye_uv) {
+float sample_depth_raw(vec2 eye_uv) {
     vec2 duv = clamp(eye_uv, vec2(0.001), vec2(0.999)) * P.depth_rect.xy;
     return textureLod(depth_tex, duv, 0.0).r;
 }
 
+// 3-tap edge-preserving horizontal depth filter: removes sub-pixel silhouette jitter/snapping
+// while panning the camera across fences, grass, and Link's outline.
+float sample_depth_smooth(vec2 eye_uv) {
+    float tx = max(P.depth_rect.z, 1.0 / 1280.0);
+    float dc = sample_depth_raw(eye_uv);
+    float dl = sample_depth_raw(vec2(eye_uv.x - tx, eye_uv.y));
+    float dr = sample_depth_raw(vec2(eye_uv.x + tx, eye_uv.y));
+    // Smooth continuous surfaces; preserve sharp foreground edges without popping
+    float span = abs(dl - dr);
+    return (span < 0.04) ? (0.5 * dc + 0.25 * (dl + dr)) : min(dc, 0.5 * (dl + dr));
+}
+
+// Far-distance 2D cutoff range [start_m, end_m] for levels 1..4
+vec2 far2d_range(float lvl) {
+    if (lvl < 1.5) return vec2(120.0, 180.0); // 1 = Sky (>150m)
+    if (lvl < 2.5) return vec2(55.0, 100.0);  // 2 = Far (>75m)
+    if (lvl < 3.5) return vec2(24.0, 48.0);   // 3 = Mid (>35m)
+    return vec2(12.0, 24.0);                  // 4 = Near (>18m)
+}
+
 // Signed UV disparity: positive = foreground (pop-out), negative = background (recessed)
-// When far_2d is enabled, smoothly tapers disparity to 0.0 (flat mono) beyond ~55m..110m.
 float disparity_at(vec2 eye_uv, float eff_sep) {
-    float raw_d = sample_depth(eye_uv);
+    float raw_d = sample_depth_smooth(eye_uv);
     float disp = (depth_closeness(raw_d) - P.conv) * eff_sep;
     if (P.far_2d > 0.5) {
+        vec2 rng = far2d_range(P.far_2d);
         float z_m = depth_linear_m(raw_d);
-        float far_keep = 1.0 - smoothstep(55.0, 110.0, z_m);
+        float far_keep = 1.0 - smoothstep(rng.x, rng.y, z_m);
         disp *= far_keep;
     }
     return disp;
 }
 
 // Foveated peripheral sample: keeps the central focal zone razor-sharp and softly
-// reduces peripheral detail / edge aliasing in the outer ring of each eye.
+// reduces peripheral aliasing in the outer ring (complements hardware VRS on Adreno 830).
 vec3 sample_foveated(sampler2D tex, vec2 sample_uv, float periph) {
     vec3 c = textureLod(tex, sample_uv, 0.0).rgb;
     if (periph <= 0.01) return c;
-    vec2 step_uv = max(P.depth_rect.zw, vec2(1.0 / 1280.0, 1.0 / 720.0)) * (1.25 + 1.75 * periph);
+    vec2 step_uv = max(P.depth_rect.zw, vec2(1.0 / 1280.0, 1.0 / 720.0)) * (1.1 + 1.4 * periph);
     vec3 avg = 0.25 * (
         textureLod(tex, clamp(sample_uv + vec2(-step_uv.x, -step_uv.y), vec2(0.001), vec2(0.999)), 0.0).rgb +
         textureLod(tex, clamp(sample_uv + vec2( step_uv.x, -step_uv.y), vec2(0.001), vec2(0.999)), 0.0).rgb +
         textureLod(tex, clamp(sample_uv + vec2(-step_uv.x,  step_uv.y), vec2(0.001), vec2(0.999)), 0.0).rgb +
         textureLod(tex, clamp(sample_uv + vec2( step_uv.x,  step_uv.y), vec2(0.001), vec2(0.999)), 0.0).rgb
     );
-    return mix(c, avg, periph * 0.65);
+    return mix(c, avg, periph * 0.45);
 }
 
 void main() {
@@ -82,7 +102,10 @@ void main() {
     // Radial eccentricity from eye center (0.0 at center, ~1.0 at corners)
     vec2 centered = (eye_uv - vec2(0.5)) * 2.0;
     float radial = length(centered);
-    float periph = (P.foveation > 0.5) ? smoothstep(0.52, 0.96, radial) : 0.0;
+    float fov_inner = (P.foveation < 1.5) ? 0.68 :
+                      (P.foveation < 2.5) ? 0.54 :
+                      (P.foveation < 3.5) ? 0.42 : 0.30;
+    float periph = (P.foveation > 0.5) ? smoothstep(fov_inner, 0.98, radial) : 0.0;
 
     // Detect 2D UI/HUD (including semi-transparent grey dialogue boxes) by comparing final_rgb
     // against the 5-tap color neighborhood of the pre-UI 3D snapshot.
@@ -130,20 +153,20 @@ void main() {
     }
 
     // Foveation edge-taper: gently reduces horizontal separation near extreme screen edges
-    // to eliminate window-edge stereo clipping, and drops peripheral raymarch steps (24 -> 8).
     float edge_taper = (P.foveation > 0.5)
-        ? (1.0 - 0.35 * smoothstep(0.75, 0.99, max(abs(centered.x), abs(centered.y))))
+        ? (1.0 - (0.15 + 0.08 * P.foveation) * smoothstep(0.75, 0.99, max(abs(centered.x), abs(centered.y))))
         : 1.0;
     float eff_sep = P.sep * edge_taper;
 
-    // Unreal-style Far-Distance 2D early-out: if center pixel is sky/far horizon (> 120m)
-    // and immediate horizontal neighbors are also far, skip the raymarch entirely!
+    // Unreal-style Far-Distance 2D early-out: skips the raymarch completely for far/sky pixels
     if (P.far_2d > 0.5) {
-        float d_center = sample_depth(eye_uv);
-        if (depth_linear_m(d_center) > 120.0) {
-            float d_l = sample_depth(vec2(clamp(eye_uv.x - eff_sep, 0.001, 0.999), eye_uv.y));
-            float d_r = sample_depth(vec2(clamp(eye_uv.x + eff_sep, 0.001, 0.999), eye_uv.y));
-            if (depth_linear_m(d_l) > 110.0 && depth_linear_m(d_r) > 110.0) {
+        vec2 rng = far2d_range(P.far_2d);
+        float cut_m = rng.y;
+        float d_center = sample_depth_raw(eye_uv);
+        if (depth_linear_m(d_center) > cut_m) {
+            float d_l = sample_depth_raw(vec2(clamp(eye_uv.x - eff_sep, 0.001, 0.999), eye_uv.y));
+            float d_r = sample_depth_raw(vec2(clamp(eye_uv.x + eff_sep, 0.001, 0.999), eye_uv.y));
+            if (depth_linear_m(d_l) > rng.x && depth_linear_m(d_r) > rng.x) {
                 vec3 sky_rgb = (P.has_hud > 0.5) ? textureLod(scene3d_tex, eye_uv, 0.0).rgb : final_rgb;
                 colour = vec4(mix(sky_rgb, final_rgb, hud_alpha), 1.0);
                 return;
@@ -151,11 +174,14 @@ void main() {
         }
     }
 
-    // Continuous foreground-to-background heightfield raymarch along the epipolar line.
-    // Foveation drops peripheral ring (r > 0.52) from 24 steps to 8 steps (~3x faster in periphery).
+    // Continuous 32-step foreground-to-background heightfield raymarch along the epipolar line.
+    // Foveation scales down peripheral raymarch steps smoothly based on foveation level.
     float max_disp = (1.0 - P.conv) * eff_sep;
-    float min_disp = (P.far_2d > 0.5) ? (-P.conv * eff_sep * 0.5) : (-P.conv * eff_sep);
-    int steps = (P.foveation > 0.5 && radial > 0.52) ? 8 : 24;
+    float min_disp = (P.far_2d > 0.5) ? (-P.conv * eff_sep * 0.45) : (-P.conv * eff_sep);
+    int periph_steps = (P.foveation < 1.5) ? 16 :
+                       (P.foveation < 2.5) ? 12 :
+                       (P.foveation < 3.5) ? 8 : 6;
+    int steps = (P.foveation > 0.5 && radial > fov_inner) ? periph_steps : 32;
     float step_d = (max_disp - min_disp) / float(steps);
 
     bool found_hit = false;
@@ -172,26 +198,24 @@ void main() {
     bg_disp = disp_prev;
     bg_u = u_prev;
 
-    if (f_prev >= 0.0 && f_prev <= step_d * 1.65) {
+    if (f_prev >= 0.0 && f_prev <= step_d * 1.75) {
         found_hit = true;
         hit_d = d_prev;
     }
 
-    for (int i = 1; i <= 24; i++) {
+    for (int i = 1; i <= 32; i++) {
         if (i > steps) break;
         float d_curr = max_disp - step_d * float(i);
         float u_curr = clamp(eye_uv.x + eye_sign * d_curr, 0.001, 0.999);
         float disp_curr = disparity_at(vec2(u_curr, eye_uv.y), eff_sep);
         float f_curr = disp_curr - d_curr;
 
-        // Track farthest valid background sample for clean disocclusion fill
         if (disp_curr < bg_disp) {
             bg_disp = disp_curr;
             bg_u = u_curr;
         }
 
-        // Accept first genuine foreground-to-background zero-crossing (rejecting steep back-side jumps)
-        if (!found_hit && f_prev <= 0.0 && f_curr >= 0.0 && f_curr <= step_d * 1.65) {
+        if (!found_hit && f_prev <= 0.0 && f_curr >= 0.0 && f_curr <= step_d * 1.75) {
             float alpha = clamp(-f_prev / max(f_curr - f_prev, 1e-6), 0.0, 1.0);
             hit_d = mix(d_prev, d_curr, alpha);
             found_hit = true;

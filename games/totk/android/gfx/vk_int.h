@@ -161,6 +161,8 @@ typedef struct {
     int has_cache_control;   /* pipelineCreationCacheControl: a pipeline can be asked of the pipeline cache alone (vk_draw.c pipe_get) */
     int has_pipeline_library;
     int pipeline_library_fast_linking, pipeline_library_independent_interpolation;
+    int has_vrs_attach, vrs_has_4x4;
+    uint32_t vrs_texel_w, vrs_texel_h;
     int subgroup_fix, subgroup_control;
     VkPhysicalDeviceSubgroupProperties subgroup;
     VkPhysicalDeviceSubgroupSizeControlProperties subgroup_sizes;

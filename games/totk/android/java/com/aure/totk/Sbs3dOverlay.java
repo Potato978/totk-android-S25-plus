@@ -48,14 +48,22 @@ final class Sbs3dOverlay {
     static final int ENGINE_DUALCAM  = 1;
     static final int ENGINE_DUALPASS = 2;
 
-    static final int FLAG_FOVEATION = 1 << 0;
-    static final int FLAG_FAR2D     = 1 << 1;
+    static final int FOV_SHIFT   = 0;
+    static final int FOV_MASK    = 0x07;
+    static final int FAR2D_SHIFT = 3;
+    static final int FAR2D_MASK  = 0x38;
+    static final int DPOPT_SHIFT = 6;
+    static final int DPOPT_MASK  = 0xC0;
+    static final int FLAGS_VALID = 0xFF;
 
     private static final String PREFS = "totk_sbs3d_prefs";
     private static final String[] MODE_LABELS   = {"Off", "Half-SBS", "Full-SBS", "Auto"};
     private static final String[] MODE_ENV      = {"", "half", "full", "auto"};
     private static final String[] ENGINE_LABELS = {"Depth Reproj", "Dual-Cam AFR", "Dual-Pass"};
     private static final String[] ENGINE_ENV    = {"", "dualcam", "dualpass"};
+    private static final String[] FOV_LABELS    = {"Off", "Low", "Med (Quest)", "High", "Ultra"};
+    private static final String[] FAR2D_LABELS  = {"Off", "Sky >150m", "Far >75m", "Mid >35m", "Near >18m"};
+    private static final String[] DPOPT_LABELS  = {"Full (Shadow+UI)", "UI-Once", "Off (Double)"};
 
     private final Activity activity;
     private final XrDisplayBridge xrBridge;
@@ -98,7 +106,7 @@ final class Sbs3dOverlay {
             depthPct = clamp(nativeVals[1], 0f, 100f);
             convPct = clamp(nativeVals[2], 0f, 100f);
             engine = Math.max(ENGINE_DEPTH, Math.min(ENGINE_DUALPASS, Math.round(nativeVals[3])));
-            flags = Math.round(nativeVals[4]) & (FLAG_FOVEATION | FLAG_FAR2D);
+            flags = Math.round(nativeVals[4]) & FLAGS_VALID;
         } catch (Throwable ignored) {}
 
         if (mode != MODE_OFF) lastActiveMode = mode;
@@ -114,7 +122,7 @@ final class Sbs3dOverlay {
             depthPct = clamp(sp.getFloat("depth", 40f), 0f, 100f);
             convPct = clamp(sp.getFloat("conv", 35f), 0f, 100f);
             engine = Math.max(ENGINE_DEPTH, Math.min(ENGINE_DUALPASS, sp.getInt("engine", ENGINE_DEPTH)));
-            flags = sp.getInt("flags", 0) & (FLAG_FOVEATION | FLAG_FAR2D);
+            flags = sp.getInt("flags", 0) & FLAGS_VALID;
             if (mode != MODE_OFF) lastActiveMode = mode;
         }
     }
@@ -381,9 +389,9 @@ final class Sbs3dOverlay {
         engHint.setTextSize(11f);
         engHint.setPadding(0, px(5), 0, 0);
 
-        // Live Optimization toggles row (Foveation + Far-Distance 2D Cutoff)
+        // Live Optimization controls (Hardware VRS Foveation + Far-2D Cutoff + Dual-Pass Oculus Opts)
         TextView optHdr = new TextView(activity);
-        optHdr.setText("3D Optimizations (Live Toggles)");
+        optHdr.setText("3D Performance & Comfort (Tap to Cycle)");
         optHdr.setTextColor(0xFFB0BEC5);
         optHdr.setTextSize(12f);
         optHdr.setPadding(0, px(12), 0, px(6));
@@ -392,7 +400,12 @@ final class Sbs3dOverlay {
         optRow.setOrientation(LinearLayout.HORIZONTAL);
         TextView fovBtn = new TextView(activity);
         TextView farBtn = new TextView(activity);
-        for (TextView b : new TextView[]{fovBtn, farBtn}) {
+        TextView dpOptBtn = new TextView(activity);
+        TextView optHint = new TextView(activity);
+        optHint.setTextColor(0xFF90A4AE);
+        optHint.setTextSize(11f);
+        optHint.setPadding(0, px(5), 0, 0);
+        for (TextView b : new TextView[]{fovBtn, farBtn, dpOptBtn}) {
             b.setTextSize(12f);
             b.setTypeface(Typeface.DEFAULT_BOLD);
             b.setGravity(Gravity.CENTER);
@@ -423,30 +436,42 @@ final class Sbs3dOverlay {
                 engBtns[i].setBackground(bg);
             }
             if (engine == ENGINE_DUALPASS) {
-                engHint.setText("Dual-Pass (Same-Tick): updates logic once & renders exact frozen moment twice (L+R). True zero-lag 3D; heavier GPU cost (pair with lower render scale / FSR).");
+                engHint.setText("Dual-Pass (Oculus Single-Submit): renders L+R from exact same tick inside 1 Vulkan submission (zero arena stalls) with Shadow Reuse + UI-Once.");
             } else if (engine == ENGINE_DUALCAM) {
                 engHint.setText("Dual-Cam AFR: true L/R 3D cameras alternating every frame — zero disocclusion blur & zero extra GPU cost, best at 60 fps.");
             } else {
-                engHint.setText("Depth Reproj: single-pass SuperDepth3D-style heightfield raymarch — fastest, smooth continuous depth at 30-60 fps.");
+                engHint.setText("Depth Reproj: 32-step edge-smoothed heightfield raymarch — fastest, smooth continuous depth at 30-60 fps.");
             }
 
-            boolean fovOn = (flags & FLAG_FOVEATION) != 0;
-            fovBtn.setText(fovOn ? "Foveation: ON" : "Foveation: OFF");
-            fovBtn.setTextColor(fovOn ? Color.WHITE : 0xFFB0BEC5);
+            int fovLvl = Math.min(4, (flags & FOV_MASK) >>> FOV_SHIFT);
+            fovBtn.setText("HW Foveation: " + FOV_LABELS[fovLvl]);
+            fovBtn.setTextColor(fovLvl > 0 ? Color.WHITE : 0xFFB0BEC5);
             GradientDrawable fbg = new GradientDrawable();
             fbg.setCornerRadius(px(8));
-            fbg.setColor(fovOn ? 0xFF00695C : 0xFF1B2430);
-            fbg.setStroke(px(1), fovOn ? 0xFF4DB6AC : 0xFF2E3B4E);
+            fbg.setColor(fovLvl > 0 ? 0xFF00695C : 0xFF1B2430);
+            fbg.setStroke(px(1), fovLvl > 0 ? 0xFF4DB6AC : 0xFF2E3B4E);
             fovBtn.setBackground(fbg);
 
-            boolean farOn = (flags & FLAG_FAR2D) != 0;
-            farBtn.setText(farOn ? "Far 2D Cutoff: ON" : "Far 2D Cutoff: OFF");
-            farBtn.setTextColor(farOn ? Color.WHITE : 0xFFB0BEC5);
+            int farLvl = Math.min(4, (flags & FAR2D_MASK) >>> FAR2D_SHIFT);
+            farBtn.setText("Far 2D: " + FAR2D_LABELS[farLvl]);
+            farBtn.setTextColor(farLvl > 0 ? Color.WHITE : 0xFFB0BEC5);
             GradientDrawable rbg = new GradientDrawable();
             rbg.setCornerRadius(px(8));
-            rbg.setColor(farOn ? 0xFF00695C : 0xFF1B2430);
-            rbg.setStroke(px(1), farOn ? 0xFF4DB6AC : 0xFF2E3B4E);
+            rbg.setColor(farLvl > 0 ? 0xFF00695C : 0xFF1B2430);
+            rbg.setStroke(px(1), farLvl > 0 ? 0xFF4DB6AC : 0xFF2E3B4E);
             farBtn.setBackground(rbg);
+
+            int dpOpt = Math.min(2, (flags & DPOPT_MASK) >>> DPOPT_SHIFT);
+            dpOptBtn.setText("Dual-Pass Oculus Opts: " + DPOPT_LABELS[dpOpt]);
+            dpOptBtn.setTextColor(dpOpt < 2 ? Color.WHITE : 0xFFB0BEC5);
+            GradientDrawable dbg = new GradientDrawable();
+            dbg.setCornerRadius(px(8));
+            dbg.setColor(dpOpt == 0 ? 0xFF4A148C : (dpOpt == 1 ? 0xFF1565C0 : 0xFF1B2430));
+            dbg.setStroke(px(1), dpOpt == 0 ? 0xFFCE93D8 : (dpOpt == 1 ? 0xFF64B5F6 : 0xFF2E3B4E));
+            dpOptBtn.setBackground(dbg);
+            dpOptBtn.setVisibility(engine == ENGINE_DUALPASS ? View.VISIBLE : View.GONE);
+
+            optHint.setText("HW Foveation uses Adreno 830 VRS (1x1 center, 2x2/4x4 edges) for real GPU FPS gains. Far 2D flattens distant horizon to 2D.");
 
             dispStatus.setText(describeDisplay());
         };
@@ -504,12 +529,23 @@ final class Sbs3dOverlay {
         root.addView(engHint);
 
         fovBtn.setOnClickListener(v -> {
-            flags ^= FLAG_FOVEATION;
+            int cur = Math.min(4, (flags & FOV_MASK) >>> FOV_SHIFT);
+            int next = (cur + 1) % FOV_LABELS.length;
+            flags = (flags & ~FOV_MASK) | (next << FOV_SHIFT);
             dialogRefreshHook.run();
             applyLive(true);
         });
         farBtn.setOnClickListener(v -> {
-            flags ^= FLAG_FAR2D;
+            int cur = Math.min(4, (flags & FAR2D_MASK) >>> FAR2D_SHIFT);
+            int next = (cur + 1) % FAR2D_LABELS.length;
+            flags = (flags & ~FAR2D_MASK) | (next << FAR2D_SHIFT);
+            dialogRefreshHook.run();
+            applyLive(true);
+        });
+        dpOptBtn.setOnClickListener(v -> {
+            int cur = Math.min(2, (flags & DPOPT_MASK) >>> DPOPT_SHIFT);
+            int next = (cur + 1) % DPOPT_LABELS.length;
+            flags = (flags & ~DPOPT_MASK) | (next << DPOPT_SHIFT);
             dialogRefreshHook.run();
             applyLive(true);
         });
@@ -520,6 +556,11 @@ final class Sbs3dOverlay {
         optRow.addView(farBtn, rlp);
         root.addView(optHdr);
         root.addView(optRow);
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        dlp.topMargin = px(6);
+        root.addView(dpOptBtn, dlp);
+        root.addView(optHint);
 
         // Depth / Separation slider
         final TextView depthVal = new TextView(activity);
@@ -765,10 +806,15 @@ final class Sbs3dOverlay {
             else map.put("TOTK_SBS3D", MODE_ENV[mode]);
             if (engine == ENGINE_DEPTH) map.remove("TOTK_SBS3D_ENGINE");
             else map.put("TOTK_SBS3D_ENGINE", ENGINE_ENV[engine]);
-            if ((flags & FLAG_FOVEATION) != 0) map.put("TOTK_SBS3D_FOVEATION", "1");
+            int fovLvl = Math.min(4, (flags & FOV_MASK) >>> FOV_SHIFT);
+            if (fovLvl > 0) map.put("TOTK_SBS3D_FOVEATION", String.valueOf(fovLvl));
             else map.remove("TOTK_SBS3D_FOVEATION");
-            if ((flags & FLAG_FAR2D) != 0) map.put("TOTK_SBS3D_FAR2D", "1");
+            int farLvl = Math.min(4, (flags & FAR2D_MASK) >>> FAR2D_SHIFT);
+            if (farLvl > 0) map.put("TOTK_SBS3D_FAR2D", String.valueOf(farLvl));
             else map.remove("TOTK_SBS3D_FAR2D");
+            int dpOpt = Math.min(2, (flags & DPOPT_MASK) >>> DPOPT_SHIFT);
+            if (dpOpt > 0) map.put("TOTK_SBS3D_DPOPT", String.valueOf(dpOpt));
+            else map.remove("TOTK_SBS3D_DPOPT");
             map.put("TOTK_SBS3D_DEPTH", String.valueOf(Math.round(depthPct)));
             map.put("TOTK_SBS3D_CONVERGENCE", String.valueOf(Math.round(convPct)));
 

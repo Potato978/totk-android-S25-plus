@@ -1,14 +1,14 @@
 /* Stereoscopic Side-by-Side (SBS) 3D for XR glasses (XREAL Air 2 / One).
  * Supports three live-switchable 3D engines:
- *   0 = Depth Reprojection: captures pre-UI 3D color + main 3D depth buffer at the UI boundary
- *       (vk_canvas_first_ui), runs a continuous heightfield raymarch per eye, and keeps 2D HUD un-warped.
+ *   0 = Depth Reprojection: 32-step continuous heightfield raymarch + 3-tap edge smooth + un-warped HUD.
  *   1 = Dual-Camera (AFR): alternates genuine Left/Right 3D perspective camera matrices on even/odd
  *       frames in TotK's 2368-byte camera UBO, caches both real eye buffers, and composites them
  *       side-by-side with the current frame's 2D HUD cleanly on top at zero parallax.
- *   2 = Same-Tick Dual-Pass (True 3D): replays the exact same frozen game submission twice inside
- *       submit_exec (Pass 1 = Left Eye, Pass 2 = Right Eye), capturing both real eyes from the exact
- *       same game tick with zero temporal lag and crisp un-warped 2D HUD.
- * Plus live-toggleable Foveation and Far-Distance 2D cutoff optimizations. */
+ *   2 = Same-Tick Dual-Pass (Single-Submission True 3D): renders both Left & Right eyes from the exact
+ *       same frozen tick inside ONE Vulkan submission (zero double snapshot-arena stalls), with Oculus-style
+ *       Shadow-Map Reuse on Pass 2 + UI-Once on Pass 1.
+ * Plus Hardware Fixed Foveated Rendering (VK_KHR_fragment_shading_rate on Adreno 830) and multi-level
+ * Unreal-style Far-Distance 2D cutoff. */
 #include "vk_sbs3d.h"
 #include "vk_present_slots.h"
 #include "vk_sbs3d_spv.h"
@@ -27,6 +27,15 @@ typedef struct {
     VkFormat format;
     int is_depth;
 } sbs_image;
+
+typedef struct {
+    VkImage image;
+    VkImageView view;
+    vk_alloc memory;
+    uint32_t w, h;
+    int level;
+    int ready;
+} sbs_vrs_image;
 
 typedef struct {
     float uv_rect[4];
@@ -69,6 +78,7 @@ static struct {
     int eye_valid[2];
     sbs_image depth_copy;
     sbs_image out_slot[SBS_SLOTS];
+    sbs_vrs_image vrs;
 
     /* Per-frame candidate main 3D depth buffer (reset each frame, owned by recording thread) */
     VkImage cand_depth_img;
@@ -85,8 +95,11 @@ static struct {
     /* Dual-Camera (AFR & Same-Tick Dual-Pass) per-frame state (owned by walking/recording thread) */
     int frame_parity;
     int dualcam_patched;
+    int dualpass_in_pass;   /* 1 while inside submit_exec Dual-Pass loop */
+    int dualpass_p1_done;   /* 1 on Pass 1 after first_ui captured eye_buf[0] (enables UI-Once skip) */
     int last_engine;
     int dualcam_logged;
+    int vrs_logged_level;
     sbs_cam_cache cam_cache[SBS_CAM_CACHE];
     unsigned cam_cache_next;
 } S3D;
@@ -94,6 +107,10 @@ static struct {
 static uint32_t f2u(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
 static float u2f(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
 static float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+static int sbs_fov_level(int flags)   { int v = (flags & VK_SBS3D_FOV_MASK) >> VK_SBS3D_FOV_SHIFT; return v > 4 ? 4 : v; }
+static int sbs_far2d_level(int flags) { int v = (flags & VK_SBS3D_FAR2D_MASK) >> VK_SBS3D_FAR2D_SHIFT; return v > 4 ? 4 : v; }
+static int sbs_dpopt_mode(int flags)  { int v = (flags & VK_SBS3D_DPOPT_MASK) >> VK_SBS3D_DPOPT_SHIFT; return v > 2 ? 0 : v; }
 
 static uint64_t fnv1a_bytes(const uint8_t *p, size_t n, uint64_t seed) {
     uint64_t h = seed ? seed : 14695981039346656037ull;
@@ -110,6 +127,13 @@ static void sbs_image_free(sbs_image *im) {
     if (im->image) vkDestroyImage(V.dev, im->image, NULL);
     vk_mem_free(&im->memory);
     memset(im, 0, sizeof *im);
+}
+
+static void sbs_vrs_free(sbs_vrs_image *v) {
+    if (v->view) vkDestroyImageView(V.dev, v->view, NULL);
+    if (v->image) vkDestroyImage(V.dev, v->image, NULL);
+    vk_mem_free(&v->memory);
+    memset(v, 0, sizeof *v);
 }
 
 static int sbs_image_make(sbs_image *im, uint32_t w, uint32_t h, VkFormat format, int is_depth, int color_attach) {
@@ -198,6 +222,121 @@ static void sbs_transition(VkCommandBuffer cb, VkImage image, VkImageAspectFlags
         .pImageMemoryBarriers = &b
     };
     vkCmdPipelineBarrier2(cb, &d);
+}
+
+/* Hardware Fixed Foveated Rendering (VK_KHR_fragment_shading_rate):
+ * Generates a tiny R8_UINT shading-rate map (e.g. 80x45 = 3.6 KB) where:
+ *   0x00 = 1x1 (full native center), 0x05 = 2x2 (4x fewer fragments), 0x0A = 4x4 (16x fewer fragments).
+ * Uploaded ONLY when pass resolution or foveation level changes — zero per-frame CPU/DMA overhead. */
+int vk_sbs3d_vrs_attachment(VkCommandBuffer cb, uint32_t pass_w, uint32_t pass_h,
+                            VkRenderingFragmentShadingRateAttachmentInfoKHR *out) {
+    if (!V.has_vrs_attach || !V.vrs_texel_w || !V.vrs_texel_h || !out || !cb) return 0;
+    if (!vk_sbs3d_active() || pass_w < 640 || pass_h < 360) return 0;
+    int lvl = sbs_fov_level(vk_sbs3d_flags());
+    if (lvl <= 0) return 0;
+
+    uint32_t vw = (pass_w + V.vrs_texel_w - 1u) / V.vrs_texel_w;
+    uint32_t vh = (pass_h + V.vrs_texel_h - 1u) / V.vrs_texel_h;
+    if (!vw || !vh || vw > 1024 || vh > 1024) return 0;
+
+    if (!S3D.vrs.ready || S3D.vrs.w != vw || S3D.vrs.h != vh || S3D.vrs.level != lvl) {
+        if (!S3D.vrs.image || S3D.vrs.w != vw || S3D.vrs.h != vh) {
+            sbs_vrs_free(&S3D.vrs);
+            VkImageCreateInfo ci = {
+                VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                .imageType = VK_IMAGE_TYPE_2D,
+                .format = VK_FORMAT_R8_UINT,
+                .extent = {vw, vh, 1},
+                .mipLevels = 1,
+                .arrayLayers = 1,
+                .samples = VK_SAMPLE_COUNT_1_BIT,
+                .tiling = VK_IMAGE_TILING_OPTIMAL,
+                .usage = VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+            };
+            if (vkCreateImage(V.dev, &ci, NULL, &S3D.vrs.image) != VK_SUCCESS) {
+                memset(&S3D.vrs, 0, sizeof S3D.vrs);
+                return 0;
+            }
+            VkMemoryRequirements req;
+            vkGetImageMemoryRequirements(V.dev, S3D.vrs.image, &req);
+            if (!vk_mem_alloc(&req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &S3D.vrs.memory)) {
+                vkDestroyImage(V.dev, S3D.vrs.image, NULL);
+                memset(&S3D.vrs, 0, sizeof S3D.vrs);
+                return 0;
+            }
+            VKCHECK(vkBindImageMemory(V.dev, S3D.vrs.image, S3D.vrs.memory.mem, S3D.vrs.memory.off));
+            VkImageViewCreateInfo vi = {
+                VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                .image = S3D.vrs.image,
+                .viewType = VK_IMAGE_VIEW_TYPE_2D,
+                .format = VK_FORMAT_R8_UINT,
+                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}
+            };
+            if (vkCreateImageView(V.dev, &vi, NULL, &S3D.vrs.view) != VK_SUCCESS) {
+                sbs_vrs_free(&S3D.vrs);
+                return 0;
+            }
+            S3D.vrs.w = vw;
+            S3D.vrs.h = vh;
+        }
+
+        /* Build radial foveation shading-rate map (Vulkan spec §27.6: (log2(w)<<2)|log2(h)) */
+        float r_1x1, r_2x2;
+        switch (lvl) {
+            case 1:  r_1x1 = 0.65f; r_2x2 = 1.15f; break; /* Low: wide 1x1 center, 2x2 outer edges */
+            case 2:  r_1x1 = 0.50f; r_2x2 = 0.78f; break; /* Med (Quest): 1x1 center, 2x2 mid, 4x4 outer */
+            case 3:  r_1x1 = 0.38f; r_2x2 = 0.64f; break; /* High: aggressive 2x2/4x4 for 60 FPS Dual-Pass */
+            default: r_1x1 = 0.28f; r_2x2 = 0.52f; break; /* Ultra: tight 1x1 focal spot, max GPU savings */
+        }
+        uint8_t rate_4x4 = V.vrs_has_4x4 ? 0x0Au : 0x05u; /* 4x4 if supported, else 2x2 */
+
+        VkBuffer tb; VkDeviceSize to;
+        size_t nbytes = (size_t)vw * (size_t)vh;
+        uint8_t *dst = vk_transient(nbytes, 16, &tb, &to);
+        for (uint32_t y = 0; y < vh; y++) {
+            float ny = (((float)y + 0.5f) / (float)vh) * 2.0f - 1.0f;
+            for (uint32_t x = 0; x < vw; x++) {
+                float nx = (((float)x + 0.5f) / (float)vw) * 2.0f - 1.0f;
+                float r = sqrtf(nx * nx + ny * ny);
+                uint8_t code = (r <= r_1x1) ? 0x00u : ((r <= r_2x2) ? 0x05u : rate_4x4);
+                dst[y * vw + x] = code;
+            }
+        }
+
+        sbs_transition(cb, S3D.vrs.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                       VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                       VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                       VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        VkBufferImageCopy reg = {
+            .bufferOffset = to,
+            .bufferRowLength = vw,
+            .bufferImageHeight = vh,
+            .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+            .imageExtent = {vw, vh, 1}
+        };
+        vkCmdCopyBufferToImage(cb, tb, S3D.vrs.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
+        sbs_transition(cb, S3D.vrs.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR,
+                       VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR,
+                       VK_ACCESS_2_FRAGMENT_SHADING_RATE_ATTACHMENT_READ_BIT_KHR);
+        S3D.vrs.level = lvl;
+        S3D.vrs.ready = 1;
+        if (S3D.vrs_logged_level != lvl) {
+            S3D.vrs_logged_level = lvl;
+            LOGV("[sbs3d-vrs] Hardware FFR active: level=%d map=%ux%u (texel=%ux%u 4x4=%d)",
+                 lvl, vw, vh, V.vrs_texel_w, V.vrs_texel_h, V.vrs_has_4x4);
+        }
+    }
+
+    *out = (VkRenderingFragmentShadingRateAttachmentInfoKHR){
+        VK_STRUCTURE_TYPE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR,
+        .pNext = NULL,
+        .imageView = S3D.vrs.view,
+        .imageLayout = VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR,
+        .shadingRateAttachmentTexelSize = {V.vrs_texel_w, V.vrs_texel_h}
+    };
+    return 1;
 }
 
 static int sbs_ensure_ready(void) {
@@ -304,7 +443,7 @@ static int sbs_ensure_ready(void) {
         S3D.failed = 1; return 0;
     }
     S3D.ready = 1;
-    LOGV("[sbs3d] Vulkan SBS 3D pipeline initialized (Depth Reproj + Dual-Cam AFR + Same-Tick Dual-Pass)");
+    LOGV("[sbs3d] Vulkan SBS 3D pipeline initialized (Depth Reproj + Dual-Cam AFR + Oculus Dual-Pass + HW VRS=%d)", V.has_vrs_attach);
     return 1;
 }
 
@@ -330,9 +469,25 @@ void vk_sbs3d_init(void) {
         else engine = VK_SBS3D_ENGINE_DEPTH;
     }
     const char *fov = getenv("TOTK_SBS3D_FOVEATION");
-    if (fov && (!strcmp(fov, "1") || !strcmp(fov, "on") || !strcmp(fov, "true"))) flags |= VK_SBS3D_FLAG_FOVEATION;
+    if (fov && *fov) {
+        int fl = atoi(fov);
+        if (!strcmp(fov, "on") || !strcmp(fov, "true")) fl = 2;
+        if (fl < 0) fl = 0; else if (fl > 4) fl = 4;
+        flags |= (fl << VK_SBS3D_FOV_SHIFT);
+    }
     const char *f2d = getenv("TOTK_SBS3D_FAR2D");
-    if (f2d && (!strcmp(f2d, "1") || !strcmp(f2d, "on") || !strcmp(f2d, "true"))) flags |= VK_SBS3D_FLAG_FAR2D;
+    if (f2d && *f2d) {
+        int fl = atoi(f2d);
+        if (!strcmp(f2d, "on") || !strcmp(f2d, "true")) fl = 2;
+        if (fl < 0) fl = 0; else if (fl > 4) fl = 4;
+        flags |= (fl << VK_SBS3D_FAR2D_SHIFT);
+    }
+    const char *dpo = getenv("TOTK_SBS3D_DPOPT");
+    if (dpo && *dpo) {
+        int fl = atoi(dpo);
+        if (fl < 0) fl = 0; else if (fl > 2) fl = 0;
+        flags |= (fl << VK_SBS3D_DPOPT_SHIFT);
+    }
 
     const char *d = getenv("TOTK_SBS3D_DEPTH");
     if (d && *d) {
@@ -351,7 +506,8 @@ void vk_sbs3d_init(void) {
     atomic_store_explicit(&S3D.depth_bits, f2u(depth), memory_order_relaxed);
     atomic_store_explicit(&S3D.conv_bits, f2u(conv), memory_order_relaxed);
     if (mode != VK_SBS3D_OFF)
-        LOGV("[sbs3d] enabled at startup: mode=%d engine=%d flags=%d depth=%.1f%% conv=%.1f%%", mode, engine, flags, depth, conv);
+        LOGV("[sbs3d] enabled at startup: mode=%d engine=%d flags=0x%x (fov=%d far2d=%d dpopt=%d) depth=%.1f%% conv=%.1f%%",
+             mode, engine, flags, sbs_fov_level(flags), sbs_far2d_level(flags), sbs_dpopt_mode(flags), depth, conv);
 }
 
 int vk_sbs3d_mode(void) {
@@ -392,7 +548,7 @@ void vk_sbs3d_set(int mode, float depth_pct, float conv_pct, int engine, int fla
     atomic_store_explicit(&S3D.inited, 1, memory_order_release);
     if (mode < VK_SBS3D_OFF || mode > VK_SBS3D_AUTO) mode = VK_SBS3D_OFF;
     if (engine < VK_SBS3D_ENGINE_DEPTH || engine > VK_SBS3D_ENGINE_DUALPASS) engine = VK_SBS3D_ENGINE_DEPTH;
-    flags &= (VK_SBS3D_FLAG_FOVEATION | VK_SBS3D_FLAG_FAR2D);
+    flags &= VK_SBS3D_FLAGS_VALID;
     depth_pct = clampf(isfinite(depth_pct) ? depth_pct : 40.0f, 0.0f, 100.0f);
     conv_pct  = clampf(isfinite(conv_pct)  ? conv_pct  : 35.0f, 0.0f, 100.0f);
     atomic_store_explicit(&S3D.depth_bits, f2u(depth_pct), memory_order_relaxed);
@@ -400,7 +556,8 @@ void vk_sbs3d_set(int mode, float depth_pct, float conv_pct, int engine, int fla
     atomic_store_explicit(&S3D.engine, engine, memory_order_relaxed);
     atomic_store_explicit(&S3D.flags, flags, memory_order_relaxed);
     atomic_store_explicit(&S3D.mode, mode, memory_order_release);
-    LOGV("[sbs3d] live update: mode=%d engine=%d flags=%d depth=%.1f%% conv=%.1f%%", mode, engine, flags, depth_pct, conv_pct);
+    LOGV("[sbs3d] live update: mode=%d engine=%d flags=0x%x (fov=%d far2d=%d dpopt=%d) depth=%.1f%% conv=%.1f%%",
+         mode, engine, flags, sbs_fov_level(flags), sbs_far2d_level(flags), sbs_dpopt_mode(flags), depth_pct, conv_pct);
 }
 
 void vk_sbs3d_get(int *mode, float *depth_pct, float *conv_pct, int *engine, int *flags) {
@@ -413,9 +570,16 @@ void vk_sbs3d_get(int *mode, float *depth_pct, float *conv_pct, int *engine, int
 }
 
 void vk_sbs3d_dualpass_begin_eye(int eye) {
+    if (eye < 0) {
+        S3D.dualpass_in_pass = 0;
+        S3D.dualpass_p1_done = 0;
+        return;
+    }
     int p = eye ? 1 : 0;
+    S3D.dualpass_in_pass = 1;
     S3D.frame_parity = p;
     S3D.captured_hud = 0;
+    S3D.dualpass_p1_done = 0;
     if (p == 0) {
         S3D.dualcam_patched = 0;
         S3D.eye_valid[0] = 0;
@@ -425,6 +589,25 @@ void vk_sbs3d_dualpass_begin_eye(int eye) {
 
 int vk_sbs3d_dualpass_need_right(void) {
     return S3D.dualcam_patched && S3D.eye_valid[0];
+}
+
+/* Oculus UI-Once: on Pass 1, once eye_buf[0] is snapshotted at first_ui, skip all remaining 2D UI draws. */
+int vk_sbs3d_dualpass_skip_ui(void) {
+    if (!S3D.dualpass_in_pass || S3D.frame_parity != 0 || !S3D.dualpass_p1_done) return 0;
+    int dpopt = sbs_dpopt_mode(vk_sbs3d_flags());
+    return (dpopt == 0 || dpopt == 1); /* Full or UI-Once */
+}
+
+/* Oculus Shadow-Map Reuse: on Pass 2, skip square depth-only light-space shadow cascades (>= 256x256)
+ * because Pass 1 already rendered those exact shadow maps on the exact same frozen tick. */
+int vk_sbs3d_dualpass_skip_shadow(int ncolor, uint32_t depth_w, uint32_t depth_h) {
+    if (!S3D.dualpass_in_pass || S3D.frame_parity != 1) return 0;
+    if (sbs_dpopt_mode(vk_sbs3d_flags()) != 0) return 0; /* Only in Full (Shadow+UI) mode */
+    return (ncolor == 0 && depth_w >= 256 && depth_w == depth_h);
+}
+
+int vk_sbs3d_dualpass_skip_draw(int ncolor, uint32_t depth_w, uint32_t depth_h) {
+    return vk_sbs3d_dualpass_skip_ui() || vk_sbs3d_dualpass_skip_shadow(ncolor, depth_w, depth_h);
 }
 
 /* Validate TotK's 2368-byte VS/FS UBO1 3D perspective scene camera (84 floats at front).
@@ -533,12 +716,14 @@ int vk_sbs3d_dualcam_ubo(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *o
     f[55] = (float)((double)cam[55] + delta * (double)cam[2]);
 
     /* 3. Off-axis asymmetric frustum convergence shift in P[0][2] (preserves TAA jitter).
-     *    When Far-2D cutoff is enabled, clamp infinity divergence to comfortable parallel-eye limits. */
+     *    When Far-2D cutoff is enabled, clamp infinity divergence based on the chosen distance tier. */
     double pm[16];
     for (int i = 0; i < 16; i++) pm[i] = cam[28 + i];
     double dp2 = (p0 * delta * p14) / conv_dist;
-    if (fbits & VK_SBS3D_FLAG_FAR2D) {
-        double max_dp2 = 0.015;
+    int far_lvl = sbs_far2d_level((int)fbits);
+    if (far_lvl > 0) {
+        static const double max_dp2_tbl[5] = { 1.0, 0.020, 0.014, 0.010, 0.006 };
+        double max_dp2 = max_dp2_tbl[far_lvl];
         if (dp2 > max_dp2) dp2 = max_dp2;
         else if (dp2 < -max_dp2) dp2 = -max_dp2;
     }
@@ -583,6 +768,8 @@ void vk_sbs3d_begin_frame(void) {
         S3D.frame_parity = 0;
     }
     S3D.dualcam_patched = 0;
+    S3D.dualpass_in_pass = 0;
+    S3D.dualpass_p1_done = 0;
 
     S3D.cand_depth_img = VK_NULL_HANDLE;
     S3D.cand_depth_fmt = VK_FORMAT_UNDEFINED;
@@ -670,6 +857,7 @@ void vk_sbs3d_capture_pre_ui(VkCommandBuffer cb, VkImage color_img, VkFormat col
                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
         S3D.captured_hud = 1;
         if (dual) S3D.eye_valid[p] = 1;
+        if (S3D.dualpass_in_pass && p == 0) S3D.dualpass_p1_done = 1;
     }
 
     if (!dual) {
@@ -689,6 +877,8 @@ int vk_sbs3d_run(VkCommandBuffer cb, unsigned slot,
 
     int eng = vk_sbs3d_engine();
     int flags = vk_sbs3d_flags();
+    int fov_lvl = sbs_fov_level(flags);
+    int far_lvl = sbs_far2d_level(flags);
     int dual = (eng == VK_SBS3D_ENGINE_DUALCAM || eng == VK_SBS3D_ENGINE_DUALPASS);
     int p = S3D.frame_parity & 1;
     int op = 1 - p;
@@ -753,8 +943,9 @@ int vk_sbs3d_run(VkCommandBuffer cb, unsigned slot,
     if (has_depth != last_hd || has_hud != last_hh || input_is_srgb != last_isrgb ||
         eng != last_eng || dual_ready != last_dr || flags != last_flags ||
         S3D.captured_vp_w != last_vpw || S3D.captured_vp_h != last_vph) {
-        LOGV("[sbs3d-status] eng=%s flags=%d dual_ready=%d has_depth=%d (vp=%ux%u in %ux%u) has_hud=%d (scene=%ux%u) srgb=%d/%d",
-             eng == VK_SBS3D_ENGINE_DUALPASS ? "dualpass" : (eng == VK_SBS3D_ENGINE_DUALCAM ? "afr" : "depth"), flags, dual_ready,
+        LOGV("[sbs3d-status] eng=%s fov=%d far2d=%d dpopt=%d vrs=%d dual_ready=%d has_depth=%d (vp=%ux%u in %ux%u) has_hud=%d (scene=%ux%u) srgb=%d/%d",
+             eng == VK_SBS3D_ENGINE_DUALPASS ? "dualpass" : (eng == VK_SBS3D_ENGINE_DUALCAM ? "afr" : "depth"),
+             fov_lvl, far_lvl, sbs_dpopt_mode(flags), V.has_vrs_attach, dual_ready,
              has_depth, S3D.captured_vp_w, S3D.captured_vp_h, S3D.depth_copy.w, S3D.depth_copy.h,
              has_hud, cur_scene->w, cur_scene->h, srgb, input_is_srgb);
         last_hd = has_depth; last_hh = has_hud; last_isrgb = input_is_srgb;
@@ -776,8 +967,8 @@ int vk_sbs3d_run(VkCommandBuffer cb, unsigned slot,
         .has_hud = has_hud ? 1.0f : 0.0f,
         .dual_cam = dual_ready ? 1.0f : 0.0f,
         .dual_parity = (float)p,
-        .foveation = (flags & VK_SBS3D_FLAG_FOVEATION) ? 1.0f : 0.0f,
-        .far_2d = (flags & VK_SBS3D_FLAG_FAR2D) ? 1.0f : 0.0f
+        .foveation = (float)fov_lvl,
+        .far_2d = (float)far_lvl
     };
 
     VkRenderingAttachmentInfo att = {

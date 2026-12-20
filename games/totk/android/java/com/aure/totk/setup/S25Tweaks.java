@@ -83,14 +83,18 @@ final class S25Tweaks {
                 "Depth Reproj = fastest; Dual-Cam AFR = real L/R alternating frames (best at 60 fps); Same-Tick Dual-Pass = true zero-lag 2x render per tick (higher GPU cost)",
                 new String[]{"Depth Reprojection (Default)", "Dual-Camera AFR (60fps)", "Same-Tick Dual-Pass (True 3D)"},
                 new String[]{"", "dualcam", "dualpass"}));
-        entries.add(new Entry("TOTK_SBS3D_FOVEATION", "3D Foveated Peripheral Optimization",
-                "Cuts outer-edge 3D shader work and softens peripheral edges while keeping center focus sharp (toggleable live in-game)",
-                new String[]{"Off (Default)", "On"},
-                new String[]{"", "1"}));
+        entries.add(new Entry("TOTK_SBS3D_FOVEATION", "3D Hardware Foveated Rendering (Adreno 830 VRS)",
+                "Real hardware VK_KHR_fragment_shading_rate FFR: keeps center 1x1 crisp while shading outer edges at 2x2 / 4x4 for genuine GPU FPS gains",
+                new String[]{"Off (Default)", "Low (Outer 2x2)", "Med (Quest 1x1/2x2/4x4)", "High (60fps Dual-Pass)", "Ultra (Max FPS)"},
+                new String[]{"", "1", "2", "3", "4"}));
         entries.add(new Entry("TOTK_SBS3D_FAR2D", "3D Far-Distance 2D Cutoff (Unreal-Style)",
-                "Flattens distant sky, clouds, and far mountains (> ~80m) to mono 2D and skips sky raymarch for extra FPS & eye comfort",
-                new String[]{"Off (Default)", "On"},
-                new String[]{"", "1"}));
+                "Flattens distant scenery beyond the chosen range to mono 2D and skips sky/horizon raymarch for extra FPS & eye comfort",
+                new String[]{"Off (Default)", "Sky Only (>150m)", "Far (>75m)", "Mid (>35m)", "Near (>18m)"},
+                new String[]{"", "1", "2", "3", "4"}));
+        entries.add(new Entry("TOTK_SBS3D_DPOPT", "Dual-Pass Oculus Optimizations",
+                "Full reuses Pass-1 light-space shadow maps on Pass 2 + renders 2D HUD once; UI-Once keeps double shadows; Off renders both passes fully",
+                new String[]{"Full: Shadow Reuse + UI-Once (Default)", "UI-Once Only", "Off (Full Double Render)"},
+                new String[]{"", "1", "2"}));
         entries.add(new Entry("TOTK_SBS3D_DEPTH", "3D Depth / Separation",
                 "Default stereo strength (fine-tune live with the in-game slider)",
                 new String[]{"40% (Default)", "20% (Subtle)", "60% (Strong)", "80% (Deep)", "100% (Max)"},
