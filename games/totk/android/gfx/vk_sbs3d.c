@@ -347,7 +347,7 @@ void vk_sbs3d_note_depth(VkImage image, VkFormat format, uint32_t w, uint32_t h,
     if (!vk_sbs3d_active() || !image || !(aspect & VK_IMAGE_ASPECT_DEPTH_BIT)) return;
     uint32_t vw = (vp_w > 0 && vp_w <= w) ? vp_w : w;
     uint32_t vh = (vp_h > 0 && vp_h <= h) ? vp_h : h;
-    if ((uint64_t)vw * vh >= (uint64_t)S3D.cand_depth_vp_w * S3D.cand_depth_vp_h) {
+    if ((uint64_t)vw * vh > (uint64_t)S3D.cand_depth_vp_w * S3D.cand_depth_vp_h) {
         S3D.cand_depth_img = image;
         S3D.cand_depth_fmt = format;
         S3D.cand_depth_w = w;
@@ -490,7 +490,7 @@ int vk_sbs3d_run(VkCommandBuffer cb, unsigned slot,
             (float)ch / (float)final_h
         },
         .depth_rect = { d_sx, d_sy, tx_w, tx_h },
-        .sep = (depth_pct / 100.0f) * 0.045f,
+        .sep = (depth_pct / 100.0f) * 0.022f,
         .conv = conv_pct / 100.0f,
         .has_depth = has_depth ? 1.0f : 0.0f,
         .has_hud = has_hud ? 1.0f : 0.0f
