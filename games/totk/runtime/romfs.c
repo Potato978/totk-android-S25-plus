@@ -53,11 +53,22 @@ static int image_fd=-1;
 static int chunk_fds[MAX_CHUNKS];
 static unsigned nchunks;
 static uint64_t chunk_size;
+#include "totk_romfs_reclaim.h"
+static totk_romfs_reclaim romfs_reclaim = { .mu = PTHREAD_MUTEX_INITIALIZER };
 static ssize_t src_pread(int fd,void *buf,size_t n,off_t off) {
- if(!nchunks||fd!=image_fd)return pread(fd,buf,n,off);
- uint64_t c=(uint64_t)off/chunk_size,o=(uint64_t)off%chunk_size;if(c>=nchunks)return 0;
- if(n>chunk_size-o)n=(size_t)(chunk_size-o);
- return pread(chunk_fds[c],buf,n,(off_t)o);
+ int target_fd = fd;
+ off_t target_off = off;
+ if(nchunks&&fd==image_fd) {
+  uint64_t c=(uint64_t)off/chunk_size,o=(uint64_t)off%chunk_size;if(c>=nchunks)return 0;
+  if(n>chunk_size-o)n=(size_t)(chunk_size-o);
+  target_fd = chunk_fds[c];
+  target_off = (off_t)o;
+ }
+ ssize_t r = pread(target_fd,buf,n,target_off);
+ if(r >= (ssize_t)TOTK_ROMFS_RECLAIM_MIN_BYTES) {
+  totk_romfs_reclaim_record(&romfs_reclaim, target_fd, (uint64_t)target_off, (uint64_t)r);
+ }
+ return r;
 }
 static const uint8_t *image_map;
 static char mount_name[32];

@@ -3,6 +3,7 @@
    Loose files remain necessary for live translator publication and old installations. */
 #include "vk_seed_io.h"
 #include "vk_seed_pack.h"
+#include "totk_seed_prefetch.h"
 #include "vk_shader_xlate.h"
 #include "nvn_hmap.h"
 #include "thread_place.h"
@@ -176,12 +177,33 @@ static void warm_plan(void) { /* index sizes, not payload reads; io_mu */
         warm_limit = (size_t)((wanted + ((1u << 20) - 1)) & ~UINT64_C(1048575));
     }
     stats.warm_cap = warm_limit;
+    size_t pf_count = 0, pf_cap = 0;
+    totk_seed_span *pf_spans = NULL;
+    int do_pf = packed.fd >= 0 && totk_seed_prefetch_enabled();
     for (seed_file *f = recent_head; f; f = f->recent_next) {
         if (f->size < warm_limit && f->size + 1 <= warm_limit - warm_planned) {
             f->reserved = f->size + 1; warm_planned += f->reserved;
             queue(&warm_head, &warm_tail, f);
+            if (do_pf && f->packed && f->size > 0) {
+                if (pf_count == pf_cap) {
+                    size_t ncap = pf_cap ? pf_cap * 2u : 256u;
+                    totk_seed_span *ns = realloc(pf_spans, ncap * sizeof *ns);
+                    if (ns) { pf_spans = ns; pf_cap = ncap; }
+                }
+                if (pf_count < pf_cap) {
+                    pf_spans[pf_count].offset = f->offset;
+                    pf_spans[pf_count].size = f->size;
+                    pf_spans[pf_count].prio = totk_seed_name_prio(f->name);
+                    pf_count++;
+                }
+            }
         } else stats.warm_skipped++;
     }
+    if (pf_spans && pf_count > 0) {
+        unsigned wins = totk_seed_prefetch_issue(packed.fd, pf_spans, pf_count);
+        if (wins) fprintf(stderr, "[seed-io] prefetched %zu packed spans in %u coalesced 2MiB windows\n", pf_count, wins);
+    }
+    free(pf_spans);
 }
 static void cancel_warm(seed_file *f) { /* io_mu; demand never waits for queued warming */
     seed_file **link = &warm_head, *previous = NULL;

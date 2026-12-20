@@ -90,16 +90,33 @@ static inline int totk_s25_profile_apply_for(const char *soc, const char *model)
     count += totk_s25_set_default("TOTK_PRIO_RENDER", "-4", applied, sizeof applied, &used);
     count += totk_s25_set_default("TOTK_PRIO_WALK", "-8", applied, sizeof applied, &used);
 
-    /* 3. Adreno 830 Vulkan defaults tuned for long-session VMA/RAM stability:
+    /* 3. Adreno 830 Vulkan & XR Mirror defaults tuned for S25+ (SM8750 / 12 GB RAM):
      *    - Keep TOTK_VK_DESC_STOCK off (upstream default) so descriptor pools release VMAs/RAM.
-     *    - Use 2 upload + 2 compile threads to limit peak memory/VMA bursts on 12 GB + DeX.
-     *    - Enable TOTK_VK_NAN_MINMAX=1 by default to fix fire/wind white-box NaN artifacts. */
+     *    - Use 2 upload + 2 compile + 2 recorder threads to balance Oryon perf cores & VMA bursts.
+     *    - Enable TOTK_VK_NAN_MINMAX=1 by default to fix fire/wind white-box NaN artifacts.
+     *    - Enable XR Mirror & Adreno wins: PAUSE_ON_DISPLAY_OFF=0, REC_ONE_PRIMARY=1, LOAD_ELIDE=1,
+     *      FEEDBACK_NARROW=1, WB_ALIAS=1, GPU_TIME=hardware, ORYON_BG_PIN=1, SEED_PREFETCH=1,
+     *      ROMFS_RECLAIM=1, AUDIO_SLEW=1, XLATE_WORKERS=2. */
     count += totk_s25_set_default("TOTK_VK_NAN_MINMAX", "1", applied, sizeof applied, &used);
     count += totk_s25_set_default("TOTK_VK_UPLOAD_THREADS", "2", applied, sizeof applied, &used);
     count += totk_s25_set_default("TOTK_VK_COMPILE_THREADS", "2", applied, sizeof applied, &used);
+    count += totk_s25_set_default("TOTK_VK_REC_THREADS", "2", applied, sizeof applied, &used);
+    count += totk_s25_set_default("TOTK_VK_REC_ONE_PRIMARY", "1", applied, sizeof applied, &used);
+    count += totk_s25_set_default("TOTK_VK_LOAD_ELIDE", "1", applied, sizeof applied, &used);
+    count += totk_s25_set_default("TOTK_VK_FEEDBACK_NARROW", "1", applied, sizeof applied, &used);
+    count += totk_s25_set_default("TOTK_WB_ALIAS", "1", applied, sizeof applied, &used);
+    count += totk_s25_set_default("TOTK_GPU_TIME", "hardware", applied, sizeof applied, &used);
+    count += totk_s25_set_default("TOTK_PAUSE_ON_DISPLAY_OFF", "0", applied, sizeof applied, &used);
+    count += totk_s25_set_default("TOTK_ORYON_BG_PIN", "1", applied, sizeof applied, &used);
+    count += totk_s25_set_default("TOTK_SEED_PREFETCH", "1", applied, sizeof applied, &used);
+    count += totk_s25_set_default("TOTK_ROMFS_RECLAIM", "1", applied, sizeof applied, &used);
+    count += totk_s25_set_default("TOTK_AUDIO_SLEW", "1", applied, sizeof applied, &used);
+    count += totk_s25_set_default("TOTK_XLATE_WORKERS", "2", applied, sizeof applied, &used);
     count += totk_s25_set_default("TOTK_MAP_WARN", "1", applied, sizeof applied, &used);
     if (!fg) {
         count += totk_s25_set_default("TOTK_VK_SPLIT_PASS_DRAWS", "512", applied, sizeof applied, &used);
+        count += totk_s25_set_default("TOTK_FRAME_RATE_HINT", "1", applied, sizeof applied, &used);
+        count += totk_s25_set_default("TOTK_FRAME_RATE_HINT_HZ", "max", applied, sizeof applied, &used);
     }
 
     fprintf(stderr, "[totk-s25] active (soc=%s model=%s forced=%d fg=%d fps60=%d): applied %d defaults: %s\n",

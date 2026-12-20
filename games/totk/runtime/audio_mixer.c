@@ -11,6 +11,7 @@
    Effect algorithms/layouts follow Ryujinx.Audio (MIT; third_party/licenses/Ryujinx-Audio.txt). */
 #include "runtime.h"
 #include "audio_mixer.h"
+#include "totk_audio_slew.h"
 #include "audio_reverb.h"
 #include "audio_effects.h"
 #include "thread_place.h"
@@ -54,6 +55,7 @@ typedef struct Mixer {
     _Atomic uint64_t flush_until; _Atomic unsigned stop_epoch; unsigned callback_epoch;
     _Atomic uint64_t callback_frames,callback_nonzero;
     unsigned lifecycle_epoch;                    /* callback-owned: discard pre-pause samples even after a quick resume */
+    totk_audio_slew slew;                        /* callback-owned: gentle +/-0.4% anti-windup PI rate slew */
     EffectState *effect; int *effect_order; unsigned effect_reported;
     uint64_t *sink_address; uint32_t *sink_size, *sink_offset, *sink_old, *sink_written;
     unsigned reported;                             /* one-time reports */
@@ -159,13 +161,45 @@ static void pull_frames(Mixer *m, float *out, uint32_t frames) {
         atomic_fetch_add(&m->trims, 1); atomic_fetch_add(&m->trimmed_frames, have - prefill);
         rd = wr - prefill;
         have = prefill;
+        totk_audio_slew_reset(&m->slew);
     }
-    uint32_t n = frames < have ? frames : (uint32_t)have;
-    uint64_t nonzero=0;
-    for (uint32_t i = 0; i < n; i++) { uint64_t k = (rd + i) % RING_FRAMES; out[2 * i] = m->ring[2 * k]; out[2 * i + 1] = m->ring[2 * k + 1];if(out[2*i]!=0 || out[2*i+1]!=0)nonzero++; }
-    atomic_fetch_add(&m->callback_nonzero,nonzero);
-    if (n < frames) { memset(out + 2 * n, 0, (frames - n) * 2 * sizeof(float));atomic_fetch_add(&m->underruns,1);atomic_fetch_add(&m->missing_frames,frames-n);m->ready=0; }
-    atomic_store_explicit(&m->rd, rd + n, memory_order_release);
+    uint64_t nonzero = 0;
+    if (m->unit_ok && totk_audio_slew_enabled(&m->slew) && have >= 2) {
+        double ratio = totk_audio_slew_step(&m->slew, have, prefill + (uint64_t)(frames / 2u));
+        double pos = m->slew.frac;
+        uint32_t produced = 0;
+        for (uint32_t i = 0; i < frames; i++) {
+            uint64_t idx = (uint64_t)pos;
+            if (idx + 1u >= have) break;
+            float a = (float)(pos - (double)idx);
+            uint64_t k0 = (rd + idx) % RING_FRAMES;
+            uint64_t k1 = (rd + idx + 1u) % RING_FRAMES;
+            float l = m->ring[2 * k0] + a * (m->ring[2 * k1] - m->ring[2 * k0]);
+            float r = m->ring[2 * k0 + 1] + a * (m->ring[2 * k1 + 1] - m->ring[2 * k0 + 1]);
+            out[2 * i] = l; out[2 * i + 1] = r;
+            if (l != 0.0f || r != 0.0f) nonzero++;
+            pos += ratio;
+            produced++;
+        }
+        uint64_t adv = (uint64_t)pos;
+        if (adv > have) adv = have;
+        m->slew.frac = pos - (double)adv;
+        atomic_fetch_add(&m->callback_nonzero, nonzero);
+        if (produced < frames) {
+            memset(out + 2 * produced, 0, (frames - produced) * 2 * sizeof(float));
+            atomic_fetch_add(&m->underruns, 1);
+            atomic_fetch_add(&m->missing_frames, frames - produced);
+            m->ready = 0;
+            totk_audio_slew_reset(&m->slew);
+        }
+        atomic_store_explicit(&m->rd, rd + adv, memory_order_release);
+    } else {
+        uint32_t n = frames < have ? frames : (uint32_t)have;
+        for (uint32_t i = 0; i < n; i++) { uint64_t k = (rd + i) % RING_FRAMES; out[2 * i] = m->ring[2 * k]; out[2 * i + 1] = m->ring[2 * k + 1];if(out[2*i]!=0 || out[2*i+1]!=0)nonzero++; }
+        atomic_fetch_add(&m->callback_nonzero,nonzero);
+        if (n < frames) { memset(out + 2 * n, 0, (frames - n) * 2 * sizeof(float));atomic_fetch_add(&m->underruns,1);atomic_fetch_add(&m->missing_frames,frames-n);m->ready=0; totk_audio_slew_reset(&m->slew); }
+        atomic_store_explicit(&m->rd, rd + n, memory_order_release);
+    }
 }
 #if defined(__APPLE__)
 static OSStatus pull(void *ctx, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *ts, UInt32 bus, UInt32 frames, AudioBufferList *io) {

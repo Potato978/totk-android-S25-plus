@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include "android_perf.h"
 #include "live_ctl.h"   /* live TOTK_PRIO_RENDER / TOTK_TIMER_SLACK_NS (stubs off Linux) */
+#include "totk_oryon_affinity.h"
 #if defined(__linux__)
 #include <ctype.h>
 #include <errno.h>
@@ -171,7 +172,12 @@ static inline void totk_thread_background_select(const char *root, const cpu_set
         if (capacity[cpu] < low) low = capacity[cpu];
         if (capacity[cpu] > high) high = capacity[cpu];
     }
-    if (low == high || (uint64_t)low * 100 >= (uint64_t)high * 60) return;
+    if (low == high) return;
+    if ((uint64_t)low * 100 >= (uint64_t)high * 60) {
+        /* Snapdragon 8 Elite (Oryon 6x 3.53GHz + 2x 4.47GHz = 79% ratio): exclude prime cores when opted in. */
+        totk_oryon_background_select(allowed, capacity, low, high, selected, decision);
+        return;
+    }
     cpu_set_t slow = *allowed;
     for (unsigned cpu = 0; cpu < CPU_SETSIZE; cpu++)
         if (CPU_ISSET(cpu, allowed) && capacity[cpu] != low) CPU_CLR(cpu, &slow);

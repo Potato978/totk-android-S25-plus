@@ -166,6 +166,25 @@ public final class TotkActivity extends NativeActivity {
             }
         } catch (Throwable ignored) {}
     }
+    private final Runnable gameBoosterKeepalive = new Runnable() {
+        @Override public void run() {
+            if (!resumed || isFinishing() || isDestroyed()) return;
+            if (!displayPaused && !callPaused) setAndroidGameState(true);
+            getWindow().getDecorView().postDelayed(this, 25000L);
+        }
+    };
+    private void startGameBoosterKeepalive() {
+        try {
+            android.view.View decor = getWindow().getDecorView();
+            decor.removeCallbacks(gameBoosterKeepalive);
+            decor.postDelayed(gameBoosterKeepalive, 25000L);
+        } catch (Throwable ignored) {}
+    }
+    private void stopGameBoosterKeepalive() {
+        try {
+            getWindow().getDecorView().removeCallbacks(gameBoosterKeepalive);
+        } catch (Throwable ignored) {}
+    }
     private void setAndroidGameState(boolean active) {
         if (Build.VERSION.SDK_INT < 33) return;
         try {
@@ -415,6 +434,7 @@ public final class TotkActivity extends NativeActivity {
         if (f != null && !displayPaused) f.resume();
         if (xrBridge != null) xrBridge.onActivityResumed();
         setAndroidGameState(true);
+        startGameBoosterKeepalive();
         if (!displayPaused) bootProgress.resume();
         showUpdate();
         checkExitNotice();
@@ -467,6 +487,7 @@ public final class TotkActivity extends NativeActivity {
         bootProgress.pause();
         applyFrameRateHint();
         exitNotice.pause();
+        stopGameBoosterKeepalive();
         setAndroidGameState(false);
         mirrorLogToExternal();
         if (touchOverlay != null) touchOverlay.onPause();
@@ -491,6 +512,7 @@ public final class TotkActivity extends NativeActivity {
         updatePresentPrerotate(0);
         if (companion != null) { companion.close(); companion = null; }
         if (saves != null) { saves.close(1500); saves = null; }
+        stopGameBoosterKeepalive();
         setAndroidGameState(false);
         if (touchOverlay != null) { touchOverlay.destroy(); touchOverlay = null; }
         if (feedback != null) { feedback.close(); feedback = null; }

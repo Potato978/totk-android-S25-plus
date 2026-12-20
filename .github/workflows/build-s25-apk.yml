@@ -466,6 +466,7 @@ jobs:
             --version-name "$VERSION_NAME" \
             -o "$RUNNER_TEMP/TotK-Native-S25Plus.apk" \
             "${EXTRA_ARGS[@]}"
+          python3 games/totk/android/apk/check_16kb_elf.py "$RUNNER_TEMP/TotK-Native-S25Plus.apk"
           (cd "$RUNNER_TEMP" && sha256sum TotK-Native-S25Plus.apk > TotK-Native-S25Plus.apk.sha256)
           cat "$RUNNER_TEMP/TotK-Native-S25Plus.apk.sha256"
 

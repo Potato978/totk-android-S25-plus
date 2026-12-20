@@ -1151,7 +1151,7 @@ public final class SetupActivity extends Activity implements SetupService.Listen
             case MOD_CONFLICTS: modScreen(ModScreens.Page.CONFLICTS); break;
         }
         String buildVer = buildCommit();
-        String verLabel = "S25+ r24" + (buildVer != null && !buildVer.isEmpty() ? " · " + (buildVer.length() > 7 ? buildVer.substring(0, 7) : buildVer) : "");
+        String verLabel = "S25+ r25" + (buildVer != null && !buildVer.isEmpty() ? " · " + (buildVer.length() > 7 ? buildVer.substring(0, 7) : buildVer) : "");
         TextView verBadge = Theme.text(this, verLabel, false, 15, Theme.TEXT3);
         board.put(verBadge, 58, screen == Screen.HOME ? 1048 : 1026, Widgets.Board.WRAP, Widgets.Board.WRAP, Widgets.Board.START, Widgets.Board.END);
         gameBanner();
