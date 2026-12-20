@@ -21,6 +21,7 @@ void vk_sbs3d_get(int *mode, float *depth_pct, float *conv_pct);
 /* Called per frame from vk_draw.c while recording (only when vk_sbs3d_active() != 0). */
 void vk_sbs3d_begin_frame(void);
 void vk_sbs3d_note_depth(VkImage image, VkFormat format, uint32_t w, uint32_t h,
+                         uint32_t vp_w, uint32_t vp_h,
                          unsigned level, unsigned layer, VkImageAspectFlags aspect);
 void vk_sbs3d_capture_pre_ui(VkCommandBuffer cb, VkImage color_img, VkFormat color_fmt,
                              uint32_t color_w, uint32_t color_h, unsigned color_level, unsigned color_layer);

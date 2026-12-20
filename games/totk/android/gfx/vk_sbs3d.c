@@ -23,6 +23,7 @@ typedef struct {
 
 typedef struct {
     float uv_rect[4];
+    float depth_rect[4];
     float sep;
     float conv;
     float has_depth;
@@ -49,9 +50,11 @@ static struct {
     VkImage cand_depth_img;
     VkFormat cand_depth_fmt;
     uint32_t cand_depth_w, cand_depth_h;
+    uint32_t cand_depth_vp_w, cand_depth_vp_h;
     unsigned cand_depth_level, cand_depth_layer;
     VkImageAspectFlags cand_depth_aspect;
 
+    uint32_t captured_vp_w, captured_vp_h;
     int captured_hud;
     int captured_depth;
 } S3D;
@@ -330,20 +333,27 @@ void vk_sbs3d_begin_frame(void) {
     S3D.cand_depth_img = VK_NULL_HANDLE;
     S3D.cand_depth_fmt = VK_FORMAT_UNDEFINED;
     S3D.cand_depth_w = S3D.cand_depth_h = 0;
+    S3D.cand_depth_vp_w = S3D.cand_depth_vp_h = 0;
     S3D.cand_depth_level = S3D.cand_depth_layer = 0;
     S3D.cand_depth_aspect = 0;
+    S3D.captured_vp_w = S3D.captured_vp_h = 0;
     S3D.captured_hud = 0;
     S3D.captured_depth = 0;
 }
 
 void vk_sbs3d_note_depth(VkImage image, VkFormat format, uint32_t w, uint32_t h,
+                         uint32_t vp_w, uint32_t vp_h,
                          unsigned level, unsigned layer, VkImageAspectFlags aspect) {
     if (!vk_sbs3d_active() || !image || !(aspect & VK_IMAGE_ASPECT_DEPTH_BIT)) return;
-    if ((uint64_t)w * h >= (uint64_t)S3D.cand_depth_w * S3D.cand_depth_h) {
+    uint32_t vw = (vp_w > 0 && vp_w <= w) ? vp_w : w;
+    uint32_t vh = (vp_h > 0 && vp_h <= h) ? vp_h : h;
+    if ((uint64_t)vw * vh >= (uint64_t)S3D.cand_depth_vp_w * S3D.cand_depth_vp_h) {
         S3D.cand_depth_img = image;
         S3D.cand_depth_fmt = format;
         S3D.cand_depth_w = w;
         S3D.cand_depth_h = h;
+        S3D.cand_depth_vp_w = vw;
+        S3D.cand_depth_vp_h = vh;
         S3D.cand_depth_level = level;
         S3D.cand_depth_layer = layer;
         S3D.cand_depth_aspect = aspect;
@@ -357,10 +367,12 @@ static void sbs_copy_depth_now(VkCommandBuffer cb) {
                    VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
                    VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    uint32_t copy_w = (S3D.cand_depth_vp_w > 0 && S3D.cand_depth_vp_w <= S3D.cand_depth_w) ? S3D.cand_depth_vp_w : S3D.cand_depth_w;
+    uint32_t copy_h = (S3D.cand_depth_vp_h > 0 && S3D.cand_depth_vp_h <= S3D.cand_depth_h) ? S3D.cand_depth_vp_h : S3D.cand_depth_h;
     VkImageCopy region = {
         .srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, S3D.cand_depth_level, S3D.cand_depth_layer, 1},
         .dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1},
-        .extent = {S3D.cand_depth_w, S3D.cand_depth_h, 1}
+        .extent = {copy_w, copy_h, 1}
     };
     vkCmdCopyImage(cb, S3D.cand_depth_img, VK_IMAGE_LAYOUT_GENERAL,
                    S3D.depth_copy.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
@@ -368,6 +380,8 @@ static void sbs_copy_depth_now(VkCommandBuffer cb) {
                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                    VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    S3D.captured_vp_w = copy_w;
+    S3D.captured_vp_h = copy_h;
     S3D.captured_depth = 1;
 }
 
@@ -377,7 +391,7 @@ void vk_sbs3d_capture_pre_ui(VkCommandBuffer cb, VkImage color_img, VkFormat col
     if (!sbs_ensure_ready()) return;
 
     /* Copy pre-UI 3D color canvas (blit handles BGRA/RGBA/sRGB conversion cleanly into RGBA8 UNORM) */
-    if (sbs_image_make(&S3D.scene3d, color_w, color_h, VK_FORMAT_R8G8B8A8_UNORM, 0, 0)) {
+    if (sbs_image_make(&S3D.scene3d, color_w, color_h, VK_FORMAT_R8G8B8A8_SRGB, 0, 0)) {
         sbs_transition(cb, S3D.scene3d.image, VK_IMAGE_ASPECT_COLOR_BIT,
                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
@@ -427,10 +441,11 @@ int vk_sbs3d_run(VkCommandBuffer cb, unsigned slot,
     int has_hud = S3D.captured_hud && S3D.scene3d.raw != VK_NULL_HANDLE;
     int has_depth = S3D.captured_depth && S3D.depth_copy.raw != VK_NULL_HANDLE;
 
+    VkImageView scene3d_view = input_is_srgb ? S3D.scene3d.display : S3D.scene3d.raw;
     VkDescriptorSet set = vk_alloc_set(S3D.dsl);
     VkDescriptorImageInfo infos[3] = {
         {S3D.linear_sampler, final_view, VK_IMAGE_LAYOUT_GENERAL},
-        {S3D.linear_sampler, has_hud ? S3D.scene3d.raw : final_view,
+        {S3D.linear_sampler, has_hud ? scene3d_view : final_view,
          has_hud ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL},
         {S3D.nearest_sampler, has_depth ? S3D.depth_copy.raw : final_view,
          has_depth ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL}
@@ -451,6 +466,22 @@ int vk_sbs3d_run(VkCommandBuffer cb, unsigned slot,
     float depth_pct = u2f(atomic_load_explicit(&S3D.depth_bits, memory_order_relaxed));
     float conv_pct  = u2f(atomic_load_explicit(&S3D.conv_bits, memory_order_relaxed));
 
+    float d_sx = (has_depth && S3D.depth_copy.w > 0) ? ((float)S3D.captured_vp_w / (float)S3D.depth_copy.w) : 1.0f;
+    float d_sy = (has_depth && S3D.depth_copy.h > 0) ? ((float)S3D.captured_vp_h / (float)S3D.depth_copy.h) : 1.0f;
+    float tx_w = (has_hud && S3D.scene3d.w > 0) ? (1.0f / (float)S3D.scene3d.w) : 0.0f;
+    float tx_h = (has_hud && S3D.scene3d.h > 0) ? (1.0f / (float)S3D.scene3d.h) : 0.0f;
+
+    static int last_hd = -1, last_hh = -1, last_isrgb = -1;
+    static uint32_t last_vpw = 0, last_vph = 0;
+    if (has_depth != last_hd || has_hud != last_hh || input_is_srgb != last_isrgb ||
+        S3D.captured_vp_w != last_vpw || S3D.captured_vp_h != last_vph) {
+        LOGV("[sbs3d-status] has_depth=%d (vp=%ux%u in %ux%u) has_hud=%d (scene=%ux%u) srgb=%d/%d",
+             has_depth, S3D.captured_vp_w, S3D.captured_vp_h, S3D.depth_copy.w, S3D.depth_copy.h,
+             has_hud, S3D.scene3d.w, S3D.scene3d.h, srgb, input_is_srgb);
+        last_hd = has_depth; last_hh = has_hud; last_isrgb = input_is_srgb;
+        last_vpw = S3D.captured_vp_w; last_vph = S3D.captured_vp_h;
+    }
+
     sbs_push push = {
         .uv_rect = {
             (float)cx / (float)final_w,
@@ -458,6 +489,7 @@ int vk_sbs3d_run(VkCommandBuffer cb, unsigned slot,
             (float)cw / (float)final_w,
             (float)ch / (float)final_h
         },
+        .depth_rect = { d_sx, d_sy, tx_w, tx_h },
         .sep = (depth_pct / 100.0f) * 0.045f,
         .conv = conv_pct / 100.0f,
         .has_depth = has_depth ? 1.0f : 0.0f,

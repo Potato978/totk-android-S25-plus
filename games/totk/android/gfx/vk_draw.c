@@ -928,7 +928,7 @@ static void sbs3d_note_scene_draw(void) {
     int64_t err = (int64_t)sw * 9 - (int64_t)sh * 16;
     if (err >= -375 && err <= 375) {
         vk_sbs3d_note_depth(vk_tex_image(R.dtex), R.dfmt, vk_tex_width(R.dtex, R.dlevel),
-                            vk_tex_height(R.dtex, R.dlevel), R.dlevel, R.dlayer, vk_tex_aspect(R.dtex));
+                            vk_tex_height(R.dtex, R.dlevel), sw, sh, R.dlevel, R.dlayer, vk_tex_aspect(R.dtex));
     }
 }
 static void overlay_scene_draw(void) {
