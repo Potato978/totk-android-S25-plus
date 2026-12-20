@@ -17,7 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { SBS_SLOTS = VK_PRESENT_SLOT_CAPACITY, SBS_CAM_CACHE = 4 };
+enum { SBS_SLOTS = VK_PRESENT_SLOT_CAPACITY, SBS_CAM_CACHE = 4, SBS_VRS_CACHE = 32 };
 
 typedef struct {
     VkImage image;
@@ -79,7 +79,7 @@ static struct {
     int eye_valid[2];
     sbs_image depth_copy;
     sbs_image out_slot[SBS_SLOTS];
-    sbs_vrs_image vrs;
+    sbs_vrs_image vrs_cache[SBS_VRS_CACHE];
 
     /* Per-frame candidate main 3D depth buffer (reset each frame, owned by recording thread) */
     VkImage cand_depth_img;
@@ -146,6 +146,7 @@ static void sbs_vrs_free(sbs_vrs_image *v) {
 static int sbs_image_make(sbs_image *im, uint32_t w, uint32_t h, VkFormat format, int is_depth, int color_attach) {
     if (!w || !h || w > V.props.limits.maxImageDimension2D || h > V.props.limits.maxImageDimension2D) return 0;
     if (im->image && im->w == w && im->h == h && im->format == format && im->is_depth == is_depth) return 1;
+    if (im->image) vkDeviceWaitIdle(V.dev);
     sbs_image_free(im);
 
     VkFormat raw = (!is_depth && format == VK_FORMAT_R8G8B8A8_SRGB) ? VK_FORMAT_R8G8B8A8_UNORM : format;
@@ -246,46 +247,57 @@ int vk_sbs3d_vrs_attachment(VkCommandBuffer cb, uint32_t pass_w, uint32_t pass_h
     uint32_t vh = (pass_h + V.vrs_texel_h - 1u) / V.vrs_texel_h;
     if (!vw || !vh || vw > 1024 || vh > 1024) return 0;
 
-    if (!S3D.vrs.ready || S3D.vrs.w != vw || S3D.vrs.h != vh || S3D.vrs.level != lvl) {
-        if (!S3D.vrs.image || S3D.vrs.w != vw || S3D.vrs.h != vh) {
-            sbs_vrs_free(&S3D.vrs);
-            VkImageCreateInfo ci = {
-                VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-                .imageType = VK_IMAGE_TYPE_2D,
-                .format = VK_FORMAT_R8_UINT,
-                .extent = {vw, vh, 1},
-                .mipLevels = 1,
-                .arrayLayers = 1,
-                .samples = VK_SAMPLE_COUNT_1_BIT,
-                .tiling = VK_IMAGE_TILING_OPTIMAL,
-                .usage = VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR | VK_IMAGE_USAGE_TRANSFER_DST_BIT
-            };
-            if (vkCreateImage(V.dev, &ci, NULL, &S3D.vrs.image) != VK_SUCCESS) {
-                memset(&S3D.vrs, 0, sizeof S3D.vrs);
-                return 0;
-            }
-            VkMemoryRequirements req;
-            vkGetImageMemoryRequirements(V.dev, S3D.vrs.image, &req);
-            if (!vk_mem_alloc(&req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &S3D.vrs.memory)) {
-                vkDestroyImage(V.dev, S3D.vrs.image, NULL);
-                memset(&S3D.vrs, 0, sizeof S3D.vrs);
-                return 0;
-            }
-            VKCHECK(vkBindImageMemory(V.dev, S3D.vrs.image, S3D.vrs.memory.mem, S3D.vrs.memory.off));
-            VkImageViewCreateInfo vi = {
-                VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-                .image = S3D.vrs.image,
-                .viewType = VK_IMAGE_VIEW_TYPE_2D,
-                .format = VK_FORMAT_R8_UINT,
-                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}
-            };
-            if (vkCreateImageView(V.dev, &vi, NULL, &S3D.vrs.view) != VK_SUCCESS) {
-                sbs_vrs_free(&S3D.vrs);
-                return 0;
-            }
-            S3D.vrs.w = vw;
-            S3D.vrs.h = vh;
+    /* Persistent multi-slot cache keyed by (vw, vh, lvl): TotK renders multiple target sizes
+     * (720x720, 800x448, 1440x1440, 1600x896) inside the SAME command buffer, so we MUST NEVER
+     * destroy a VRS VkImage/VkImageView mid-frame while earlier passes in cb still reference it. */
+    sbs_vrs_image *v = NULL;
+    for (unsigned i = 0; i < SBS_VRS_CACHE; i++) {
+        sbs_vrs_image *c = &S3D.vrs_cache[i];
+        if (c->ready && c->w == vw && c->h == vh && c->level == lvl) {
+            v = c;
+            break;
         }
+        if (!v && !c->image) v = c;
+    }
+    if (!v) return 0;
+
+    if (!v->ready) {
+        VkImageCreateInfo ci = {
+            VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = VK_FORMAT_R8_UINT,
+            .extent = {vw, vh, 1},
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+        };
+        if (vkCreateImage(V.dev, &ci, NULL, &v->image) != VK_SUCCESS) {
+            memset(v, 0, sizeof *v);
+            return 0;
+        }
+        VkMemoryRequirements req;
+        vkGetImageMemoryRequirements(V.dev, v->image, &req);
+        if (!vk_mem_alloc(&req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &v->memory)) {
+            vkDestroyImage(V.dev, v->image, NULL);
+            memset(v, 0, sizeof *v);
+            return 0;
+        }
+        VKCHECK(vkBindImageMemory(V.dev, v->image, v->memory.mem, v->memory.off));
+        VkImageViewCreateInfo vi = {
+            VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .image = v->image,
+            .viewType = VK_IMAGE_VIEW_TYPE_2D,
+            .format = VK_FORMAT_R8_UINT,
+            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}
+        };
+        if (vkCreateImageView(V.dev, &vi, NULL, &v->view) != VK_SUCCESS) {
+            sbs_vrs_free(v);
+            return 0;
+        }
+        v->w = vw;
+        v->h = vh;
 
         /* Build radial foveation shading-rate map (Vulkan spec §27.6: (log2(w)<<2)|log2(h)) */
         float r_1x1, r_2x2;
@@ -310,9 +322,9 @@ int vk_sbs3d_vrs_attachment(VkCommandBuffer cb, uint32_t pass_w, uint32_t pass_h
             }
         }
 
-        sbs_transition(cb, S3D.vrs.image, VK_IMAGE_ASPECT_COLOR_BIT,
+        sbs_transition(cb, v->image, VK_IMAGE_ASPECT_COLOR_BIT,
                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                       VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                       VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
                        VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
         VkBufferImageCopy reg = {
             .bufferOffset = to,
@@ -321,14 +333,14 @@ int vk_sbs3d_vrs_attachment(VkCommandBuffer cb, uint32_t pass_w, uint32_t pass_h
             .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
             .imageExtent = {vw, vh, 1}
         };
-        vkCmdCopyBufferToImage(cb, tb, S3D.vrs.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
-        sbs_transition(cb, S3D.vrs.image, VK_IMAGE_ASPECT_COLOR_BIT,
+        vkCmdCopyBufferToImage(cb, tb, v->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
+        sbs_transition(cb, v->image, VK_IMAGE_ASPECT_COLOR_BIT,
                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR,
                        VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR,
                        VK_ACCESS_2_FRAGMENT_SHADING_RATE_ATTACHMENT_READ_BIT_KHR);
-        S3D.vrs.level = lvl;
-        S3D.vrs.ready = 1;
+        v->level = lvl;
+        v->ready = 1;
         if (S3D.vrs_logged_level != lvl) {
             S3D.vrs_logged_level = lvl;
             LOGV("[sbs3d-vrs] Hardware FFR active: level=%d map=%ux%u (texel=%ux%u 4x4=%d)",
@@ -339,7 +351,7 @@ int vk_sbs3d_vrs_attachment(VkCommandBuffer cb, uint32_t pass_w, uint32_t pass_h
     *out = (VkRenderingFragmentShadingRateAttachmentInfoKHR){
         VK_STRUCTURE_TYPE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR,
         .pNext = NULL,
-        .imageView = S3D.vrs.view,
+        .imageView = v->view,
         .imageLayout = VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR,
         .shadingRateAttachmentTexelSize = {V.vrs_texel_w, V.vrs_texel_h}
     };

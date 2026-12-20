@@ -1619,13 +1619,16 @@ static int begin_rendering_inner(int draw_tail) {
     VkCommandBuffer cb = vk_cb();
     split_depth_begin(cb, da.loadOp);
     vk_barrier_all(cb);
-    VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {R.host_w, R.host_h}}, .layerCount = 1, .colorAttachmentCount = nc, .pColorAttachments = ca,
+    VkRenderingFragmentShadingRateAttachmentInfoKHR vrs_info;
+    int vrs_on = (nc >= 1 && !R.native && vk_sbs3d_vrs_attachment(cb, R.host_w, R.host_h, &vrs_info));
+    VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO, .pNext = vrs_on ? &vrs_info : NULL,
+        .renderArea = {{0, 0}, {R.host_w, R.host_h}}, .layerCount = 1, .colorAttachmentCount = nc, .pColorAttachments = ca,
         .pDepthAttachment = da.imageView ? &da : NULL, .pStencilAttachment = sa.imageView ? &sa : NULL};
     { int i = pp_begin(cb, 0); PP.open = i;
       if (i >= 0) { pp_rec *r = &PP.rec[i]; r->w = R.host_w; r->h = R.host_h; r->f0 = R.cfmt[0]; r->df = R.dfmt != VK_FORMAT_UNDEFINED ? R.dfmt : R.sfmt; r->ncolor = (uint8_t)nc; PP.draws0 = g_stat_draws;
           if (R.native) r->native_op=(uint8_t)(1+(vk_tex_native_window(R.ctex[0]) ? VK_NUI_WINDOW_PASS : VK_NUI_UI_PASS)); } }
     if (R.native) native_count[vk_tex_native_window(R.ctex[0]) ? VK_NUI_WINDOW_PASS : VK_NUI_UI_PASS]++;
-    R.secondary = vk_record_enabled() && !PD.active && !PP.active && !probe_on() &&
+    R.secondary = !vrs_on && vk_record_enabled() && !PD.active && !PP.active && !probe_on() &&
         !(vk_fg_extract_active && fg_extract_inline());
     if (vk_gpuprof_on) {
         vk_gpuprof_secondary(R.secondary); /* stats stay inside secondaries; no inheritedQueries requirement */
@@ -1661,11 +1664,6 @@ static int begin_rendering_inner(int draw_tail) {
         PL.depth_view = da.imageView; PL.stencil_view = sa.imageView; PL.color_clear = R.cleared & 255u;
         PL.depth_clear = (da.imageView && da.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) |
             (sa.imageView && sa.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
-    }
-    VkRenderingFragmentShadingRateAttachmentInfoKHR vrs_info;
-    if (nc >= 1 && !R.native && vk_sbs3d_vrs_attachment(cb, R.host_w, R.host_h, &vrs_info)) {
-        vrs_info.pNext = ri.pNext;
-        ri.pNext = &vrs_info;
     }
     vkCmdBeginRendering(cb, &ri);
     totk_ft_count(FT_COUNT_PASSES, 1);
@@ -3923,9 +3921,9 @@ static VkResult pipe_create_kind(const pipe_key *k, VkPipelineLayout layout, VkP
         .combinerOps = {VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR, VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR}
     };
     if (V.has_vrs_attach) {
-        if (part < 0 || part == PL_FRAGMENT || part == PL_OUTPUT)
+        if (part < 0 || part == PL_PRE_RASTER || part == PL_FRAGMENT || part == PL_OUTPUT)
             ci.flags |= VK_PIPELINE_CREATE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
-        if (part < 0 || part == PL_FRAGMENT) {
+        if (part < 0 || part == PL_PRE_RASTER) {
             fsr.pNext = ci.pNext;
             ci.pNext = &fsr;
         }
