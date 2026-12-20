@@ -13,9 +13,9 @@ layout(push_constant) uniform SbsParams {
     float has_hud;     // 1.0 when pre-UI 3D color snapshot is valid
     float dual_cam;    // 1.0 when Dual-Camera (AFR or Same-Tick Dual-Pass) stereo pair is ready
     float dual_parity; // 0.0 = current frame is Left eye, 1.0 = current frame is Right eye
-    float foveation;   // 0..4 (0=Off, 1=Low, 2=Med, 3=High, 4=Ultra)
+    float foveation;   // 0..4 (for Depth Reproj peripheral raymarch step reduction ONLY — zero blur/vignette!)
     float far_2d;      // 0..4 (0=Off, 1=Sky>150m, 2=Far>75m, 3=Mid>35m, 4=Near>18m)
-    vec4 extra;        // xy = Oculus ATW rotational UV delta for AFR other_eye_tex, z = depth quality (0=Bal, 1=Ultra, 2=Fast), w = reserved
+    vec4 extra;        // xy = ATW rotational UV delta (AFR only), z = packed flags (qual + smart_dialog + swap), w = HUD depth UV shift
 } P;
 
 layout(location = 0) in vec2 uv;
@@ -44,12 +44,11 @@ float sample_depth_raw(vec2 eye_uv) {
     return textureLod(depth_tex, duv, 0.0).r;
 }
 
-// 3-tap edge-preserving horizontal depth filter: removes sub-pixel silhouette jitter/snapping
-// while panning the camera across fences, grass, and Link's outline.
-float sample_depth_smooth(vec2 eye_uv) {
+// 3-tap edge-preserving horizontal depth filter
+float sample_depth_smooth(vec2 eye_uv, int qual) {
     float tx = max(P.depth_rect.z, 1.0 / 1280.0);
     float dc = sample_depth_raw(eye_uv);
-    if (P.extra.z > 1.5) return dc; // Fast mode: single tap
+    if (qual >= 2) return dc; // Fast mode: single tap
     float dl = sample_depth_raw(vec2(eye_uv.x - tx, eye_uv.y));
     float dr = sample_depth_raw(vec2(eye_uv.x + tx, eye_uv.y));
     float span = abs(dl - dr);
@@ -65,8 +64,8 @@ vec2 far2d_range(float lvl) {
 }
 
 // Signed UV disparity: positive = foreground (pop-out), negative = background (recessed)
-float disparity_at(vec2 eye_uv, float eff_sep) {
-    float raw_d = sample_depth_smooth(eye_uv);
+float disparity_at(vec2 eye_uv, float eff_sep, int qual) {
+    float raw_d = sample_depth_smooth(eye_uv, qual);
     float disp = (depth_closeness(raw_d) - P.conv) * eff_sep;
     if (P.far_2d > 0.5) {
         vec2 rng = far2d_range(P.far_2d);
@@ -77,77 +76,88 @@ float disparity_at(vec2 eye_uv, float eff_sep) {
     return disp;
 }
 
-// Foveated peripheral sample: keeps the central focal zone razor-sharp and softly
-// reduces peripheral aliasing in the outer ring (complements hardware VRS on Adreno 830).
-vec3 sample_foveated(sampler2D tex, vec2 sample_uv, float periph) {
-    vec3 c = textureLod(tex, sample_uv, 0.0).rgb;
-    if (periph <= 0.01) return c;
-    vec2 step_uv = max(P.depth_rect.zw, vec2(1.0 / 1280.0, 1.0 / 720.0)) * (1.1 + 1.4 * periph);
-    vec3 avg = 0.25 * (
-        textureLod(tex, clamp(sample_uv + vec2(-step_uv.x, -step_uv.y), vec2(0.001), vec2(0.999)), 0.0).rgb +
-        textureLod(tex, clamp(sample_uv + vec2( step_uv.x, -step_uv.y), vec2(0.001), vec2(0.999)), 0.0).rgb +
-        textureLod(tex, clamp(sample_uv + vec2(-step_uv.x,  step_uv.y), vec2(0.001), vec2(0.999)), 0.0).rgb +
-        textureLod(tex, clamp(sample_uv + vec2( step_uv.x,  step_uv.y), vec2(0.001), vec2(0.999)), 0.0).rgb
-    );
-    return mix(c, avg, periph * 0.45);
-}
-
 void main() {
-    // Left eye = left half (-1.0), Right eye = right half (+1.0)
-    float eye_sign = (uv.x < 0.5) ? -1.0 : 1.0;
-    vec2 eye_uv = vec2(fract(uv.x * 2.0), uv.y);
-    vec2 src_uv = P.uv_rect.xy + eye_uv * P.uv_rect.zw;
+    // Decode packed integer flags from P.extra.z:
+    //   bits 0..1: qual (0=Balanced, 1=Ultra, 2=Fast)
+    //   bit  2:    smart_dialog (1 = True 3D behind translucent dialogue boxes)
+    //   bit  3:    swap_eyes (1 = Swap L/R)
+    int pflags = int(floor(P.extra.z + 0.5));
+    int qual = pflags & 3;
+    bool smart_dialog = ((pflags & 4) != 0);
+    bool swap_eyes = ((pflags & 8) != 0);
 
+    bool is_right_half = (uv.x >= 0.5);
+    if (swap_eyes) is_right_half = !is_right_half;
+    float eye_sign = is_right_half ? 1.0 : -1.0;
+
+    vec2 eye_uv = vec2(fract(uv.x * 2.0), uv.y);
+    // Optional subtle HUD depth shift (0.0 = flat screen plane)
+    vec2 hud_eye_uv = vec2(clamp(eye_uv.x + eye_sign * P.extra.w, 0.0, 1.0), eye_uv.y);
+    vec2 src_uv = P.uv_rect.xy + hud_eye_uv * P.uv_rect.zw;
     vec3 final_rgb = textureLod(final_tex, src_uv, 0.0).rgb;
 
-    // Radial eccentricity from eye center (0.0 at center, ~1.0 at corners)
-    vec2 centered = (eye_uv - vec2(0.5)) * 2.0;
-    float radial = length(centered);
-    float fov_inner = (P.foveation < 1.5) ? 0.68 :
-                      (P.foveation < 2.5) ? 0.54 :
-                      (P.foveation < 3.5) ? 0.42 : 0.30;
-    float periph = (P.foveation > 0.5) ? smoothstep(fov_inner, 0.98, radial) : 0.0;
-
-    // Detect 2D UI/HUD (including semi-transparent grey dialogue boxes) by comparing final_rgb
-    // against the 5-tap color neighborhood of the pre-UI 3D snapshot.
+    // Detect 2D UI/HUD by comparing final_rgb against the 5-tap neighborhood of the pre-UI 3D snapshot.
     float hud_alpha = 0.0;
+    vec3 cur_c0 = final_rgb;
     if (P.has_hud > 0.5) {
         vec2 tx = P.depth_rect.zw;
-        vec3 c0 = textureLod(scene3d_tex, eye_uv, 0.0).rgb;
-        vec3 s1 = textureLod(scene3d_tex, clamp(eye_uv + vec2(-tx.x, 0.0), vec2(0.0), vec2(1.0)), 0.0).rgb;
-        vec3 s2 = textureLod(scene3d_tex, clamp(eye_uv + vec2( tx.x, 0.0), vec2(0.0), vec2(1.0)), 0.0).rgb;
-        vec3 s3 = textureLod(scene3d_tex, clamp(eye_uv + vec2(0.0, -tx.y), vec2(0.0), vec2(1.0)), 0.0).rgb;
-        vec3 s4 = textureLod(scene3d_tex, clamp(eye_uv + vec2(0.0,  tx.y), vec2(0.0), vec2(1.0)), 0.0).rgb;
-        vec3 mn = min(c0, min(min(s1, s2), min(s3, s4))) - vec3(0.012);
-        vec3 mx = max(c0, max(max(s1, s2), max(s3, s4))) + vec3(0.012);
+        cur_c0 = textureLod(scene3d_tex, hud_eye_uv, 0.0).rgb;
+        vec3 s1 = textureLod(scene3d_tex, clamp(hud_eye_uv + vec2(-tx.x, 0.0), vec2(0.0), vec2(1.0)), 0.0).rgb;
+        vec3 s2 = textureLod(scene3d_tex, clamp(hud_eye_uv + vec2( tx.x, 0.0), vec2(0.0), vec2(1.0)), 0.0).rgb;
+        vec3 s3 = textureLod(scene3d_tex, clamp(hud_eye_uv + vec2(0.0, -tx.y), vec2(0.0), vec2(1.0)), 0.0).rgb;
+        vec3 s4 = textureLod(scene3d_tex, clamp(hud_eye_uv + vec2(0.0,  tx.y), vec2(0.0), vec2(1.0)), 0.0).rgb;
+        vec3 mn = min(cur_c0, min(min(s1, s2), min(s3, s4))) - vec3(0.012);
+        vec3 mx = max(cur_c0, max(max(s1, s2), max(s3, s4))) + vec3(0.012);
         vec3 clamped = clamp(final_rgb, mn, mx);
         vec3 diff = abs(final_rgb - clamped);
         float delta = max(diff.r, max(diff.g, diff.b));
         hud_alpha = smoothstep(0.018, 0.055, delta);
-        if (hud_alpha >= 0.99) {
-            colour = vec4(final_rgb, 1.0);
-            return;
-        }
     }
 
-    // Dual-Camera (AFR + Oculus ATW Rotational Reprojection, or Same-Tick Dual-Pass) stereo mode:
-    // Compose genuine Left & Right camera eye buffers with un-warped 2D HUD on top.
+    // Dual-Camera (Same-Tick Dual-Pass or AFR + ATW) stereo mode:
+    // Zero fake shader blur / zero vignette — hardware VRS handles foveation cleanly on 3D passes only.
     if (P.dual_cam > 0.5) {
-        bool is_right_half = (uv.x >= 0.5);
         bool current_is_right = (P.dual_parity > 0.5);
-        vec3 scene_rgb;
         if (is_right_half == current_is_right) {
-            scene_rgb = (P.has_hud > 0.5)
-                ? sample_foveated(scene3d_tex, eye_uv, periph)
-                : final_rgb;
+            // This eye IS the pass that final_tex was drawn on top of:
+            // if HUD depth == 0, final_rgb already has exact pixel-perfect 3D + UI with zero blending error!
+            if (abs(P.extra.w) < 1e-5 || P.has_hud < 0.5) {
+                colour = vec4(final_rgb, 1.0);
+            } else {
+                vec3 scene_rgb = textureLod(scene3d_tex, eye_uv, 0.0).rgb;
+                colour = vec4(mix(scene_rgb, final_rgb, hud_alpha), 1.0);
+            }
+            return;
         } else {
-            // Oculus Asynchronous Timewarp (ATW): shifts previous AFR eye by exact frame-to-frame
-            // camera yaw/pitch delta (P.extra.xy = 0 in Dual-Pass or when ATW is Off).
+            // Opposite eye (Left eye in Dual-Pass): sample genuine Left-eye 3D buffer
             vec2 atw_uv = clamp(eye_uv + P.extra.xy, vec2(0.001), vec2(0.999));
-            scene_rgb = sample_foveated(other_eye_tex, atw_uv, periph);
+            vec3 other_rgb = textureLod(other_eye_tex, atw_uv, 0.0).rgb;
+            if (P.has_hud < 0.5 || hud_alpha <= 0.005) {
+                colour = vec4(other_rgb, 1.0);
+                return;
+            }
+            if (smart_dialog) {
+                // Preserve TRUE 3D behind translucent dark UI backdrops (dialogue boxes, tooltips, fade bars):
+                // When final_rgb is a translucent darkening of cur_c0 (not bright/colored opaque text or icons),
+                // multiply other_rgb by the exact darkening ratio instead of overwriting Left eye with Right eye!
+                vec3 over = max(final_rgb - cur_c0, vec3(0.0));
+                float bright_add = max(over.r, max(over.g, over.b));
+                vec3 ratio = clamp((final_rgb + vec3(0.012)) / (cur_c0 + vec3(0.012)), vec3(0.0), vec3(1.0));
+                // Check if darkening is roughly achromatic (grey/black translucent dialogue box)
+                float r_min = min(ratio.r, min(ratio.g, ratio.b));
+                float r_max = max(ratio.r, max(ratio.g, ratio.b));
+                float chroma_diff = r_max - r_min;
+                float is_dark_box = (1.0 - smoothstep(0.025, 0.075, bright_add))
+                                  * (1.0 - smoothstep(0.06, 0.16, chroma_diff))
+                                  * smoothstep(0.08, 0.22, r_min);
+                vec3 stereo_box = other_rgb * ratio;
+                vec3 ui_rgb = mix(final_rgb, stereo_box, is_dark_box);
+                colour = vec4(mix(other_rgb, ui_rgb, hud_alpha), 1.0);
+            } else {
+                colour = vec4(mix(other_rgb, final_rgb, hud_alpha), 1.0);
+            }
+            return;
         }
-        colour = vec4(mix(scene_rgb, final_rgb, hud_alpha), 1.0);
-        return;
     }
 
     // Fallback (menus, loading screens, or depth=0): clean zero-parallax SBS view
@@ -156,13 +166,21 @@ void main() {
         return;
     }
 
-    // Foveation edge-taper: gently reduces horizontal separation near extreme screen edges
-    float edge_taper = (P.foveation > 0.5)
-        ? (1.0 - (0.15 + 0.08 * P.foveation) * smoothstep(0.75, 0.99, max(abs(centered.x), abs(centered.y))))
-        : 1.0;
-    float eff_sep = P.sep * edge_taper;
+    // In Depth Reprojection mode, opaque HUD renders at zero parallax immediately
+    if (hud_alpha >= 0.99) {
+        colour = vec4(final_rgb, 1.0);
+        return;
+    }
 
-    // Unreal-style Far-Distance 2D early-out: skips the raymarch completely for far/sky pixels
+    // Radial eccentricity (used only to reduce peripheral Depth-Reproj raymarch step count)
+    vec2 centered = (eye_uv - vec2(0.5)) * 2.0;
+    float radial = length(centered);
+    float fov_inner = (P.foveation < 1.5) ? 0.68 :
+                      (P.foveation < 2.5) ? 0.54 :
+                      (P.foveation < 3.5) ? 0.42 : 0.30;
+    float eff_sep = P.sep;
+
+    // Far-Distance 2D early-out: skips the raymarch completely for far/sky pixels
     if (P.far_2d > 0.5) {
         vec2 rng = far2d_range(P.far_2d);
         float cut_m = rng.y;
@@ -179,10 +197,9 @@ void main() {
     }
 
     // Continuous heightfield raymarch along the epipolar line.
-    // Quality tier (P.extra.z): 0 = Balanced (32 steps), 1 = Ultra (48 steps + bilateral fill), 2 = Fast (16 steps)
     float max_disp = (1.0 - P.conv) * eff_sep;
     float min_disp = (P.far_2d > 0.5) ? (-P.conv * eff_sep * 0.45) : (-P.conv * eff_sep);
-    int base_steps = (P.extra.z > 1.5) ? 16 : ((P.extra.z > 0.5) ? 48 : 32);
+    int base_steps = (qual >= 2) ? 16 : ((qual == 1) ? 48 : 32);
     int periph_steps = (P.foveation < 1.5) ? min(base_steps, 16) :
                        (P.foveation < 2.5) ? min(base_steps, 12) :
                        (P.foveation < 3.5) ? min(base_steps, 8)  : min(base_steps, 6);
@@ -198,7 +215,7 @@ void main() {
 
     float d_prev = max_disp;
     float u_prev = clamp(eye_uv.x + eye_sign * d_prev, 0.001, 0.999);
-    float disp_prev = disparity_at(vec2(u_prev, eye_uv.y), eff_sep);
+    float disp_prev = disparity_at(vec2(u_prev, eye_uv.y), eff_sep, qual);
     float f_prev = disp_prev - d_prev;
 
     bg_disp = disp_prev;
@@ -214,7 +231,7 @@ void main() {
         if (i > steps) break;
         float d_curr = max_disp - step_d * float(i);
         float u_curr = clamp(eye_uv.x + eye_sign * d_curr, 0.001, 0.999);
-        float disp_curr = disparity_at(vec2(u_curr, eye_uv.y), eff_sep);
+        float disp_curr = disparity_at(vec2(u_curr, eye_uv.y), eff_sep, qual);
         float f_curr = disp_curr - d_curr;
 
         if (disp_curr < bg_disp) {
@@ -239,10 +256,8 @@ void main() {
 
     vec3 scene_rgb;
     if (P.has_hud > 0.5) {
-        scene_rgb = sample_foveated(scene3d_tex, warped_eye_uv, periph);
-        // Ultra mode bilateral disocclusion fill: blends two valid background samples across occluded
-        // edges (fences, Link's silhouette) to soften harsh single-texel stretch blur.
-        if (!found_hit && P.extra.z > 0.5 && P.extra.z < 1.5) {
+        scene_rgb = textureLod(scene3d_tex, warped_eye_uv, 0.0).rgb;
+        if (!found_hit && qual == 1) {
             vec3 bg2 = textureLod(scene3d_tex, vec2(bg_u2, eye_uv.y), 0.0).rgb;
             vec3 bg_v = textureLod(scene3d_tex, vec2(final_u, clamp(eye_uv.y + P.depth_rect.w * 1.5, 0.001, 0.999)), 0.0).rgb;
             scene_rgb = 0.5 * scene_rgb + 0.3 * bg2 + 0.2 * bg_v;

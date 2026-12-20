@@ -2572,6 +2572,7 @@ NVN(nvnQueueSubmitCommands, void, NVNqueue *q, int n, const NVNcommandHandle *h)
 #ifdef GPU_VK
 extern int  vk_sbs3d_dualpass_active(void) __attribute__((weak));
 extern void vk_sbs3d_dualpass_begin_eye(int eye) __attribute__((weak));
+extern void vk_sbs3d_dualpass_finish_eye(void) __attribute__((weak));
 extern int  vk_sbs3d_dualpass_need_right(void) __attribute__((weak));
 extern void vk_end_rendering(void) __attribute__((weak));
 extern void vk_canvas_frame_end(void) __attribute__((weak));
@@ -2608,12 +2609,14 @@ static void submit_exec(int n, const uint64_t *h, void *ucap, uint64_t guest_ns,
        snapshot arena — zero second vkQueueSubmit2, zero second snapshot-arena wait stall, plus Oculus
        Shadow Reuse on Pass 2 & UI-Once on Pass 1. */
     if (dualpass) {
+        if (vk_sbs3d_dualpass_finish_eye) vk_sbs3d_dualpass_finish_eye();
         if (vk_sbs3d_dualpass_need_right && vk_sbs3d_dualpass_need_right()) {
             if (vk_end_rendering) vk_end_rendering();
             if (vk_canvas_frame_end) vk_canvas_frame_end();
             if (vk_sbs3d_dualpass_begin_eye) vk_sbs3d_dualpass_begin_eye(1);
             for (int i = 0; i < n; i++) { mtl_exec_rest((const uint64_t *)h + i + 1, n - i - 1); mtl_exec((const uint8_t *)h[i]); }
             mtl_exec_rest(NULL, 0);
+            if (vk_sbs3d_dualpass_finish_eye) vk_sbs3d_dualpass_finish_eye();
         }
         if (vk_sbs3d_dualpass_begin_eye) vk_sbs3d_dualpass_begin_eye(-1);
     }

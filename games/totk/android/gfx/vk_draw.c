@@ -1620,6 +1620,11 @@ static int begin_rendering_inner(int draw_tail) {
     split_depth_begin(cb, da.loadOp);
     vk_barrier_all(cb);
     VkRenderingFragmentShadingRateAttachmentInfoKHR vrs_info;
+    if (nc >= 1 && !R.native && R.ctex[0]) {
+        vk_sbs3d_note_color(vk_tex_image(R.ctex[0]), R.cfmt[0],
+                            vk_tex_width(R.ctex[0], R.clevel[0]), vk_tex_height(R.ctex[0], R.clevel[0]),
+                            R.clevel[0], R.clayer[0]);
+    }
     int vrs_on = (nc >= 1 && !R.native && vk_sbs3d_vrs_attachment(cb, R.host_w, R.host_h, &vrs_info));
     VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO, .pNext = vrs_on ? &vrs_info : NULL,
         .renderArea = {{0, 0}, {R.host_w, R.host_h}}, .layerCount = 1, .colorAttachmentCount = nc, .pColorAttachments = ca,
@@ -4970,7 +4975,7 @@ static inline __attribute__((always_inline)) int record_stage_impl(vk_shader *sh
             }
             if (!storage) {
                 uint64_t range = MINV(size ? size : 0x10000, V.props.limits.maxUniformBufferRange);
-                if (address && !vk_sbs3d_dualcam_ubo(address, size, &d->b, 1) &&
+                if (address && !vk_sbs3d_dualcam_ubo(address, size, &d->b, 1, S.has_rt && S.rt.n == 0 && S.rt.depth != NULL) &&
                     !vk_lag_uniform_read(address, range, V.props.limits.minUniformBufferOffsetAlignment, &d->b) &&
                     !vk_ub_snapshot_descriptor(address, range, &d->b)) ubo_desc(address, size, &d->b, 0, 0, b->extent, d);
             } else if (address) {
@@ -5044,7 +5049,7 @@ static inline __attribute__((always_inline)) int bind_stage_body(VkCommandBuffer
                 int storage = b->dtype == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, ok = 0;
                 if (b->kind == RB_ALPHA) { alpha_desc(&d->b); continue; }
                 if (b->kind == RB_SUPPORT) { generated_desc(b->kind, stage, grid, &d->b); ok = 1; }
-                else if (b->kind == RB_CBUF && b->reg >= 0 && b->reg < 16) ok = (!storage && vk_sbs3d_dualcam_ubo(S.ubo[stage][b->reg].addr, S.ubo[stage][b->reg].size, &d->b, 0)) || ubo_desc(S.ubo[stage][b->reg].addr, S.ubo[stage][b->reg].size, &d->b, storage, storage && b->rw, b->extent, NULL);
+                else if (b->kind == RB_CBUF && b->reg >= 0 && b->reg < 16) ok = (!storage && vk_sbs3d_dualcam_ubo(S.ubo[stage][b->reg].addr, S.ubo[stage][b->reg].size, &d->b, 0, S.has_rt && S.rt.n == 0 && S.rt.depth != NULL)) || ubo_desc(S.ubo[stage][b->reg].addr, S.ubo[stage][b->reg].size, &d->b, storage, storage && b->rw, b->extent, NULL);
                 else if (b->kind == RB_C1) {
                     uint64_t sub = vk_submit_serial();
                     static int c1off = -1; if (c1off < 0) c1off = vk_off("block");
@@ -5053,7 +5058,7 @@ static inline __attribute__((always_inline)) int bind_stage_body(VkCommandBuffer
                 }
                 else if (b->kind == RB_DRV0 || b->kind == RB_DRV2) { generated_desc(b->kind, stage, grid, &d->b); ok = 1; }
                 else if (b->kind == RB_SBUF && b->reg >= 0 && b->reg < 16) ok = ubo_desc(S.ssbo[stage][b->reg].addr, S.ssbo[stage][b->reg].size, &d->b, storage, storage && b->rw, b->extent, NULL);
-                else if (b->kind == RB_UBO_PTR && b->reg >= 0 && b->reg < 16) ok = (!storage && vk_sbs3d_dualcam_ubo(S.ubo[stage][b->reg].addr, S.ubo[stage][b->reg].size, &d->b, 0)) || ubo_desc(S.ubo[stage][b->reg].addr, S.ubo[stage][b->reg].size, &d->b, storage, storage && b->rw, b->extent, NULL);
+                else if (b->kind == RB_UBO_PTR && b->reg >= 0 && b->reg < 16) ok = (!storage && vk_sbs3d_dualcam_ubo(S.ubo[stage][b->reg].addr, S.ubo[stage][b->reg].size, &d->b, 0, S.has_rt && S.rt.n == 0 && S.rt.depth != NULL)) || ubo_desc(S.ubo[stage][b->reg].addr, S.ubo[stage][b->reg].size, &d->b, storage, storage && b->rw, b->extent, NULL);
                 else if (b->kind == RB_SBUF_UBO && b->reg >= 0 && b->reg < 16) {
                     const p_bind_buf *u = &S.ubo[stage][b->reg]; uint64_t va = 0;
                     if (u->addr && u->size >= (uint64_t)b->off + 8) vk_ub_read(u->addr + b->off, &va, 8);   /* with this submission's inline updates */
