@@ -21,12 +21,13 @@ _Static_assert(sizeof(ordered_record) % 8 == 0, "aligned deferred payload");
 typedef struct {
     VkRenderingInfo info;
     VkRenderingAttachmentInfo color[8], depth, stencil;
+    VkRenderingFragmentShadingRateAttachmentInfoKHR vrs;
     VkFormat formats[8], depth_format, stencil_format;
     VkSampleCountFlagBits samples;
     VkCommandBuffer cb;
     void *pass;
     size_t first_record, end_record;
-    int rendering, worker, has_depth, has_stencil;
+    int rendering, worker, has_depth, has_stencil, has_vrs;
 } ordered_section;
 typedef struct {
     VkCommandPool pool;
@@ -361,10 +362,26 @@ void vk_sections_begin(VkCommandBuffer cb, const VkRenderingInfo *info) {
     ordered_close(s);
     ordered_section *section = ordered_append(s);
     section->rendering = 1; section->worker = !!(info->flags & VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT);
-    if (info->pNext || info->colorAttachmentCount > 8 ||
+    const VkRenderingFragmentShadingRateAttachmentInfoKHR *vrs = NULL;
+    if (info->pNext) {
+        const VkBaseInStructure *ext = (const VkBaseInStructure *)info->pNext;
+        if (ext->sType == VK_STRUCTURE_TYPE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR &&
+                ext->pNext == NULL) {
+            vrs = (const VkRenderingFragmentShadingRateAttachmentInfoKHR *)info->pNext;
+        } else {
+            DIE("one-primary unsupported rendering description");
+        }
+    }
+    if (info->colorAttachmentCount > 8 ||
             (info->flags & (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT)))
         DIE("one-primary unsupported rendering description");
     section->info = *info;
+    section->info.pNext = NULL;
+    if (vrs) {
+        section->vrs = *vrs;
+        section->vrs.pNext = NULL;
+        section->has_vrs = 1;
+    }
     if (info->colorAttachmentCount) memcpy(section->color, info->pColorAttachments, info->colorAttachmentCount * sizeof *section->color);
     if (info->pDepthAttachment) section->depth = *info->pDepthAttachment;
     if (info->pStencilAttachment) section->stencil = *info->pStencilAttachment;
@@ -430,6 +447,7 @@ void vk_sections_until(unsigned slot, void *pass) {
         if (section->rendering) {
             VkRenderingInfo info = section->info;
             info.flags |= VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
+            info.pNext = section->has_vrs ? &section->vrs : NULL;
             info.pColorAttachments = section->color;
             info.pDepthAttachment = section->has_depth ? &section->depth : NULL;
             info.pStencilAttachment = section->has_stencil ? &section->stencil : NULL;
