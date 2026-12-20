@@ -206,6 +206,7 @@ static jboolean JNICALL native_action(JNIEnv *env, jclass cls, jint kind, jint a
 extern void runtime_android_external_surface(JNIEnv *env, jclass cls, jobject surface, jint display_id);
 extern void vk_sbs3d_set(int mode, float depth_pct, float conv_pct, int engine, int flags) __attribute__((weak));
 extern void vk_sbs3d_get(int *mode, float *depth_pct, float *conv_pct, int *engine, int *flags) __attribute__((weak));
+extern int  vk_sbs3d_vrs_texel_size(void) __attribute__((weak));
 static void native_set_sbs3d(JNIEnv *env, jclass cls, jint mode, jfloat depth_pct, jfloat conv_pct, jint engine, jint flags) {
     (void)env; (void)cls;
     if (vk_sbs3d_set) vk_sbs3d_set((int)mode, (float)depth_pct, (float)conv_pct, (int)engine, (int)flags);
@@ -215,9 +216,10 @@ static void native_get_sbs3d(JNIEnv *env, jclass cls, jfloatArray out) {
     if (!out) return;
     int mode = 0, engine = 0, flags = 0; float depth = 40.0f, conv = 35.0f;
     if (vk_sbs3d_get) vk_sbs3d_get(&mode, &depth, &conv, &engine, &flags);
+    int vrs_tx = vk_sbs3d_vrs_texel_size ? vk_sbs3d_vrs_texel_size() : 0;
     jsize len = (*env)->GetArrayLength(env, out);
-    jfloat vals[5] = {(jfloat)mode, (jfloat)depth, (jfloat)conv, (jfloat)engine, (jfloat)flags};
-    jsize n = len < 5 ? len : 5;
+    jfloat vals[6] = {(jfloat)mode, (jfloat)depth, (jfloat)conv, (jfloat)engine, (jfloat)flags, (jfloat)vrs_tx};
+    jsize n = len < 6 ? len : 6;
     if (n > 0) (*env)->SetFloatArrayRegion(env, out, 0, n, vals);
 }
 

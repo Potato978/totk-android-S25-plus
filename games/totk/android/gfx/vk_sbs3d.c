@@ -48,6 +48,7 @@ typedef struct {
     float dual_parity;
     float foveation;
     float far_2d;
+    float extra[4];
 } sbs_push;
 
 typedef struct {
@@ -100,6 +101,12 @@ static struct {
     int last_engine;
     int dualcam_logged;
     int vrs_logged_level;
+    /* Oculus Asynchronous Timewarp (ATW) camera rotation tracker for Dual-Cam AFR */
+    int prev_cam_valid;
+    float prev_cam_r[3], prev_cam_u[3], prev_cam_b[3];
+    int cur_cam_recorded;
+    float cur_cam_r[3], cur_cam_u[3], cur_cam_b[3];
+    float atw_du, atw_dv;
     sbs_cam_cache cam_cache[SBS_CAM_CACHE];
     unsigned cam_cache_next;
 } S3D;
@@ -526,6 +533,10 @@ int vk_sbs3d_flags(void) {
     return atomic_load_explicit(&S3D.flags, memory_order_acquire);
 }
 
+int vk_sbs3d_vrs_texel_size(void) {
+    return V.has_vrs_attach ? (int)V.vrs_texel_w : 0;
+}
+
 int vk_sbs3d_dualcam_active(void) {
     if (atomic_load_explicit(&S3D.mode, memory_order_acquire) == VK_SBS3D_OFF) return 0;
     int eng = atomic_load_explicit(&S3D.engine, memory_order_acquire);
@@ -601,9 +612,13 @@ int vk_sbs3d_dualpass_skip_ui(void) {
 /* Oculus Shadow-Map Reuse: on Pass 2, skip square depth-only light-space shadow cascades (>= 256x256)
  * because Pass 1 already rendered those exact shadow maps on the exact same frozen tick. */
 int vk_sbs3d_dualpass_skip_shadow(int ncolor, uint32_t depth_w, uint32_t depth_h) {
-    if (!S3D.dualpass_in_pass || S3D.frame_parity != 1) return 0;
-    if (sbs_dpopt_mode(vk_sbs3d_flags()) != 0) return 0; /* Only in Full (Shadow+UI) mode */
-    return (ncolor == 0 && depth_w >= 256 && depth_w == depth_h);
+    if (ncolor != 0 || depth_w < 256 || depth_w != depth_h) return 0;
+    if (sbs_dpopt_mode(vk_sbs3d_flags()) != 0) return 0; /* Only when tier 0 (Full / ATW+30Hz Shadows) */
+    if (S3D.dualpass_in_pass && S3D.frame_parity == 1) return 1;
+    /* Oculus Half-Rate Shadow Reuse for Dual-Cam AFR (30Hz shadow updates at 60 FPS) */
+    if (vk_sbs3d_active() && vk_sbs3d_engine() == VK_SBS3D_ENGINE_DUALCAM &&
+        S3D.frame_parity == 1 && S3D.eye_valid[0] && S3D.eye_valid[1]) return 1;
+    return 0;
 }
 
 int vk_sbs3d_dualpass_skip_draw(int ncolor, uint32_t depth_w, uint32_t depth_h) {
@@ -688,6 +703,29 @@ int vk_sbs3d_dualcam_ubo(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *o
     slot->is_cam = is_cam;
     if (!is_cam) return 0;
 
+    /* Track camera orientation for Oculus Asynchronous Timewarp (ATW) in Dual-Cam AFR */
+    if (!S3D.cur_cam_recorded && vk_sbs3d_engine() == VK_SBS3D_ENGINE_DUALCAM) {
+        S3D.cur_cam_recorded = 1;
+        S3D.cur_cam_r[0] = cam[0]; S3D.cur_cam_r[1] = cam[1]; S3D.cur_cam_r[2] = cam[2];
+        S3D.cur_cam_u[0] = cam[4]; S3D.cur_cam_u[1] = cam[5]; S3D.cur_cam_u[2] = cam[6];
+        S3D.cur_cam_b[0] = cam[8]; S3D.cur_cam_b[1] = cam[9]; S3D.cur_cam_b[2] = cam[10];
+        if (S3D.prev_cam_valid && sbs_dpopt_mode((int)fbits) < 2) {
+            double z_dot = (double)S3D.prev_cam_b[0] * cam[8] + (double)S3D.prev_cam_b[1] * cam[9] + (double)S3D.prev_cam_b[2] * cam[10];
+            if (z_dot > 0.85) {
+                double x_prev = -((double)S3D.prev_cam_r[0] * cam[8] + (double)S3D.prev_cam_r[1] * cam[9] + (double)S3D.prev_cam_r[2] * cam[10]);
+                double y_prev = -((double)S3D.prev_cam_u[0] * cam[8] + (double)S3D.prev_cam_u[1] * cam[9] + (double)S3D.prev_cam_u[2] * cam[10]);
+                double du = 0.5 * ((double)cam[28] * x_prev / z_dot);
+                double dv = 0.5 * ((double)cam[33] * y_prev / z_dot);
+                S3D.atw_du = clampf((float)du, -0.08f, 0.08f);
+                S3D.atw_dv = clampf((float)dv, -0.08f, 0.08f);
+            } else {
+                S3D.atw_du = S3D.atw_dv = 0.0f;
+            }
+        } else {
+            S3D.atw_du = S3D.atw_dv = 0.0f;
+        }
+    }
+
     float depth_pct = u2f(dbits);
     float conv_pct = u2f(cbits);
     double half_ipd = (double)(depth_pct / 100.0f) * 0.12;
@@ -763,10 +801,21 @@ void vk_sbs3d_begin_frame(void) {
         S3D.last_engine = eng;
     }
     if (eng == VK_SBS3D_ENGINE_DUALCAM) {
+        if (S3D.cur_cam_recorded) {
+            memcpy(S3D.prev_cam_r, S3D.cur_cam_r, sizeof S3D.prev_cam_r);
+            memcpy(S3D.prev_cam_u, S3D.cur_cam_u, sizeof S3D.prev_cam_u);
+            memcpy(S3D.prev_cam_b, S3D.cur_cam_b, sizeof S3D.prev_cam_b);
+            S3D.prev_cam_valid = 1;
+        } else {
+            S3D.prev_cam_valid = 0;
+        }
         S3D.frame_parity ^= 1;
-    } else if (eng == VK_SBS3D_ENGINE_DUALPASS) {
-        S3D.frame_parity = 0;
+    } else {
+        S3D.prev_cam_valid = 0;
+        if (eng == VK_SBS3D_ENGINE_DUALPASS) S3D.frame_parity = 0;
     }
+    S3D.cur_cam_recorded = 0;
+    S3D.atw_du = S3D.atw_dv = 0.0f;
     S3D.dualcam_patched = 0;
     S3D.dualpass_in_pass = 0;
     S3D.dualpass_p1_done = 0;
@@ -968,7 +1017,13 @@ int vk_sbs3d_run(VkCommandBuffer cb, unsigned slot,
         .dual_cam = dual_ready ? 1.0f : 0.0f,
         .dual_parity = (float)p,
         .foveation = (float)fov_lvl,
-        .far_2d = (float)far_lvl
+        .far_2d = (float)far_lvl,
+        .extra = {
+            (eng == VK_SBS3D_ENGINE_DUALCAM) ? S3D.atw_du : 0.0f,
+            (eng == VK_SBS3D_ENGINE_DUALCAM) ? S3D.atw_dv : 0.0f,
+            (float)sbs_dpopt_mode(flags),
+            0.0f
+        }
     };
 
     VkRenderingAttachmentInfo att = {

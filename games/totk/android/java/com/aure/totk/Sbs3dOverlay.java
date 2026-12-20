@@ -63,7 +63,9 @@ final class Sbs3dOverlay {
     private static final String[] ENGINE_ENV    = {"", "dualcam", "dualpass"};
     private static final String[] FOV_LABELS    = {"Off", "Low", "Med (Quest)", "High", "Ultra"};
     private static final String[] FAR2D_LABELS  = {"Off", "Sky >150m", "Far >75m", "Mid >35m", "Near >18m"};
-    private static final String[] DPOPT_LABELS  = {"Full (Shadow+UI)", "UI-Once", "Off (Double)"};
+    private static final String[] DEPTH_OPT_LABELS = {"Balanced (32-step)", "Ultra (48-step + Fill)", "Fast (16-step)"};
+    private static final String[] AFR_OPT_LABELS   = {"ATW + 30Hz Shadows", "ATW Only (60Hz)", "Off (Raw AFR)"};
+    private static final String[] DPOPT_LABELS     = {"Full (Shadow+UI)", "UI-Once", "Off (Double)"};
 
     private final Activity activity;
     private final XrDisplayBridge xrBridge;
@@ -78,6 +80,7 @@ final class Sbs3dOverlay {
     private int mode = MODE_OFF;
     private int engine = ENGINE_DEPTH;
     private int flags = 0;
+    private int vrsTexelSize = 0;
     private int lastActiveMode = MODE_HALF;
     private float depthPct = 40f;
     private float convPct = 35f;
@@ -99,7 +102,7 @@ final class Sbs3dOverlay {
 
     private void loadInitialState() {
         // 1. Read live native state (already initialized from totk.env on startup)
-        float[] nativeVals = new float[]{0f, 40f, 35f, 0f, 0f};
+        float[] nativeVals = new float[]{0f, 40f, 35f, 0f, 0f, 0f};
         try {
             TotkActivity.nativeGetSbs3d(nativeVals);
             mode = Math.max(MODE_OFF, Math.min(MODE_AUTO, Math.round(nativeVals[0])));
@@ -107,6 +110,7 @@ final class Sbs3dOverlay {
             convPct = clamp(nativeVals[2], 0f, 100f);
             engine = Math.max(ENGINE_DEPTH, Math.min(ENGINE_DUALPASS, Math.round(nativeVals[3])));
             flags = Math.round(nativeVals[4]) & FLAGS_VALID;
+            vrsTexelSize = Math.round(nativeVals[5]);
         } catch (Throwable ignored) {}
 
         if (mode != MODE_OFF) lastActiveMode = mode;
@@ -438,9 +442,9 @@ final class Sbs3dOverlay {
             if (engine == ENGINE_DUALPASS) {
                 engHint.setText("Dual-Pass (Oculus Single-Submit): renders L+R from exact same tick inside 1 Vulkan submission (zero arena stalls) with Shadow Reuse + UI-Once.");
             } else if (engine == ENGINE_DUALCAM) {
-                engHint.setText("Dual-Cam AFR: true L/R 3D cameras alternating every frame — zero disocclusion blur & zero extra GPU cost, best at 60 fps.");
+                engHint.setText("Dual-Cam AFR + Oculus ATW: true L/R 3D cameras with rotational Timewarp (fixes pan swim) & 30Hz shadow reuse for locked 60 fps.");
             } else {
-                engHint.setText("Depth Reproj: 32-step edge-smoothed heightfield raymarch — fastest, smooth continuous depth at 30-60 fps.");
+                engHint.setText("Depth Reproj: 16/32/48-step edge-smoothed raymarch + bilateral disocclusion fill — fastest, works at 30-60 fps.");
             }
 
             int fovLvl = Math.min(4, (flags & FOV_MASK) >>> FOV_SHIFT);
@@ -462,16 +466,32 @@ final class Sbs3dOverlay {
             farBtn.setBackground(rbg);
 
             int dpOpt = Math.min(2, (flags & DPOPT_MASK) >>> DPOPT_SHIFT);
-            dpOptBtn.setText("Dual-Pass Oculus Opts: " + DPOPT_LABELS[dpOpt]);
+            if (engine == ENGINE_DUALPASS) {
+                dpOptBtn.setText("Dual-Pass Oculus Opts: " + DPOPT_LABELS[dpOpt]);
+            } else if (engine == ENGINE_DUALCAM) {
+                dpOptBtn.setText("AFR Oculus Opts: " + AFR_OPT_LABELS[dpOpt]);
+            } else {
+                dpOptBtn.setText("Depth Reproj Quality: " + DEPTH_OPT_LABELS[dpOpt]);
+            }
             dpOptBtn.setTextColor(dpOpt < 2 ? Color.WHITE : 0xFFB0BEC5);
             GradientDrawable dbg = new GradientDrawable();
             dbg.setCornerRadius(px(8));
             dbg.setColor(dpOpt == 0 ? 0xFF4A148C : (dpOpt == 1 ? 0xFF1565C0 : 0xFF1B2430));
             dbg.setStroke(px(1), dpOpt == 0 ? 0xFFCE93D8 : (dpOpt == 1 ? 0xFF64B5F6 : 0xFF2E3B4E));
             dpOptBtn.setBackground(dbg);
-            dpOptBtn.setVisibility(engine == ENGINE_DUALPASS ? View.VISIBLE : View.GONE);
+            dpOptBtn.setVisibility(View.VISIBLE);
 
-            optHint.setText("HW Foveation uses Adreno 830 VRS (1x1 center, 2x2/4x4 edges) for real GPU FPS gains. Far 2D flattens distant horizon to 2D.");
+            if (vrsTexelSize <= 0) {
+                try {
+                    float[] nv = new float[6];
+                    TotkActivity.nativeGetSbs3d(nv);
+                    vrsTexelSize = Math.round(nv[5]);
+                } catch (Throwable ignored) {}
+            }
+            String vrsInfo = (vrsTexelSize > 0)
+                    ? ("HW VRS Ready (" + vrsTexelSize + "x" + vrsTexelSize + " tiles on Adreno 830)")
+                    : "HW VRS: Shader fallback";
+            optHint.setText(vrsInfo + " — applies to all 3 engines. Far 2D flattens distant horizon to 2D.");
 
             dispStatus.setText(describeDisplay());
         };

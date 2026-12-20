@@ -15,6 +15,7 @@ layout(push_constant) uniform SbsParams {
     float dual_parity; // 0.0 = current frame is Left eye, 1.0 = current frame is Right eye
     float foveation;   // 0..4 (0=Off, 1=Low, 2=Med, 3=High, 4=Ultra)
     float far_2d;      // 0..4 (0=Off, 1=Sky>150m, 2=Far>75m, 3=Mid>35m, 4=Near>18m)
+    vec4 extra;        // xy = Oculus ATW rotational UV delta for AFR other_eye_tex, z = depth quality (0=Bal, 1=Ultra, 2=Fast), w = reserved
 } P;
 
 layout(location = 0) in vec2 uv;
@@ -48,9 +49,9 @@ float sample_depth_raw(vec2 eye_uv) {
 float sample_depth_smooth(vec2 eye_uv) {
     float tx = max(P.depth_rect.z, 1.0 / 1280.0);
     float dc = sample_depth_raw(eye_uv);
+    if (P.extra.z > 1.5) return dc; // Fast mode: single tap
     float dl = sample_depth_raw(vec2(eye_uv.x - tx, eye_uv.y));
     float dr = sample_depth_raw(vec2(eye_uv.x + tx, eye_uv.y));
-    // Smooth continuous surfaces; preserve sharp foreground edges without popping
     float span = abs(dl - dr);
     return (span < 0.04) ? (0.5 * dc + 0.25 * (dl + dr)) : min(dc, 0.5 * (dl + dr));
 }
@@ -129,7 +130,7 @@ void main() {
         }
     }
 
-    // Dual-Camera (AFR or Same-Tick Dual-Pass) stereo mode:
+    // Dual-Camera (AFR + Oculus ATW Rotational Reprojection, or Same-Tick Dual-Pass) stereo mode:
     // Compose genuine Left & Right camera eye buffers with un-warped 2D HUD on top.
     if (P.dual_cam > 0.5) {
         bool is_right_half = (uv.x >= 0.5);
@@ -140,7 +141,10 @@ void main() {
                 ? sample_foveated(scene3d_tex, eye_uv, periph)
                 : final_rgb;
         } else {
-            scene_rgb = sample_foveated(other_eye_tex, eye_uv, periph);
+            // Oculus Asynchronous Timewarp (ATW): shifts previous AFR eye by exact frame-to-frame
+            // camera yaw/pitch delta (P.extra.xy = 0 in Dual-Pass or when ATW is Off).
+            vec2 atw_uv = clamp(eye_uv + P.extra.xy, vec2(0.001), vec2(0.999));
+            scene_rgb = sample_foveated(other_eye_tex, atw_uv, periph);
         }
         colour = vec4(mix(scene_rgb, final_rgb, hud_alpha), 1.0);
         return;
@@ -174,14 +178,15 @@ void main() {
         }
     }
 
-    // Continuous 32-step foreground-to-background heightfield raymarch along the epipolar line.
-    // Foveation scales down peripheral raymarch steps smoothly based on foveation level.
+    // Continuous heightfield raymarch along the epipolar line.
+    // Quality tier (P.extra.z): 0 = Balanced (32 steps), 1 = Ultra (48 steps + bilateral fill), 2 = Fast (16 steps)
     float max_disp = (1.0 - P.conv) * eff_sep;
     float min_disp = (P.far_2d > 0.5) ? (-P.conv * eff_sep * 0.45) : (-P.conv * eff_sep);
-    int periph_steps = (P.foveation < 1.5) ? 16 :
-                       (P.foveation < 2.5) ? 12 :
-                       (P.foveation < 3.5) ? 8 : 6;
-    int steps = (P.foveation > 0.5 && radial > fov_inner) ? periph_steps : 32;
+    int base_steps = (P.extra.z > 1.5) ? 16 : ((P.extra.z > 0.5) ? 48 : 32);
+    int periph_steps = (P.foveation < 1.5) ? min(base_steps, 16) :
+                       (P.foveation < 2.5) ? min(base_steps, 12) :
+                       (P.foveation < 3.5) ? min(base_steps, 8)  : min(base_steps, 6);
+    int steps = (P.foveation > 0.5 && radial > fov_inner) ? periph_steps : base_steps;
     float step_d = (max_disp - min_disp) / float(steps);
 
     bool found_hit = false;
@@ -189,6 +194,7 @@ void main() {
 
     float bg_disp = 1e9;
     float bg_u = eye_uv.x;
+    float bg_u2 = eye_uv.x;
 
     float d_prev = max_disp;
     float u_prev = clamp(eye_uv.x + eye_sign * d_prev, 0.001, 0.999);
@@ -197,13 +203,14 @@ void main() {
 
     bg_disp = disp_prev;
     bg_u = u_prev;
+    bg_u2 = u_prev;
 
     if (f_prev >= 0.0 && f_prev <= step_d * 1.75) {
         found_hit = true;
         hit_d = d_prev;
     }
 
-    for (int i = 1; i <= 32; i++) {
+    for (int i = 1; i <= 48; i++) {
         if (i > steps) break;
         float d_curr = max_disp - step_d * float(i);
         float u_curr = clamp(eye_uv.x + eye_sign * d_curr, 0.001, 0.999);
@@ -211,6 +218,7 @@ void main() {
         float f_curr = disp_curr - d_curr;
 
         if (disp_curr < bg_disp) {
+            bg_u2 = bg_u;
             bg_disp = disp_curr;
             bg_u = u_curr;
         }
@@ -232,6 +240,13 @@ void main() {
     vec3 scene_rgb;
     if (P.has_hud > 0.5) {
         scene_rgb = sample_foveated(scene3d_tex, warped_eye_uv, periph);
+        // Ultra mode bilateral disocclusion fill: blends two valid background samples across occluded
+        // edges (fences, Link's silhouette) to soften harsh single-texel stretch blur.
+        if (!found_hit && P.extra.z > 0.5 && P.extra.z < 1.5) {
+            vec3 bg2 = textureLod(scene3d_tex, vec2(bg_u2, eye_uv.y), 0.0).rgb;
+            vec3 bg_v = textureLod(scene3d_tex, vec2(final_u, clamp(eye_uv.y + P.depth_rect.w * 1.5, 0.001, 0.999)), 0.0).rgb;
+            scene_rgb = 0.5 * scene_rgb + 0.3 * bg2 + 0.2 * bg_v;
+        }
     } else {
         vec2 warped_src_uv = P.uv_rect.xy + warped_eye_uv * P.uv_rect.zw;
         scene_rgb = textureLod(final_tex, warped_src_uv, 0.0).rgb;

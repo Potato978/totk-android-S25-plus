@@ -91,9 +91,9 @@ final class S25Tweaks {
                 "Flattens distant scenery beyond the chosen range to mono 2D and skips sky/horizon raymarch for extra FPS & eye comfort",
                 new String[]{"Off (Default)", "Sky Only (>150m)", "Far (>75m)", "Mid (>35m)", "Near (>18m)"},
                 new String[]{"", "1", "2", "3", "4"}));
-        entries.add(new Entry("TOTK_SBS3D_DPOPT", "Dual-Pass Oculus Optimizations",
-                "Full reuses Pass-1 light-space shadow maps on Pass 2 + renders 2D HUD once; UI-Once keeps double shadows; Off renders both passes fully",
-                new String[]{"Full: Shadow Reuse + UI-Once (Default)", "UI-Once Only", "Off (Full Double Render)"},
+        entries.add(new Entry("TOTK_SBS3D_DPOPT", "3D Engine Oculus Optimizations / Quality",
+                "Dual-Pass: Shadow Reuse+UI-Once / UI-Once / Off | AFR: ATW+30Hz Shadows / ATW Only / Off | Depth: Balanced 32 / Ultra 48+Fill / Fast 16",
+                new String[]{"Tier 0: Recommended Default (Full / ATW+30Hz / Bal)", "Tier 1: Quality / Alt (UI-Once / ATW Only / Ultra 48)", "Tier 2: Off / Fast (Double / Raw AFR / Fast 16)"},
                 new String[]{"", "1", "2"}));
         entries.add(new Entry("TOTK_SBS3D_DEPTH", "3D Depth / Separation",
                 "Default stereo strength (fine-tune live with the in-game slider)",
