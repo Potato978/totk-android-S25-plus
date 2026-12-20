@@ -79,10 +79,18 @@ final class S25Tweaks {
                 "Stereoscopic 3D for XREAL Air 2 / One (also toggleable live in-game via 3D button or L3+R3)",
                 new String[]{"Off (Default)", "Half-SBS (16:9)", "Full-SBS (3840x1080)", "Auto (Full on 32:9, else Half)"},
                 new String[]{"", "half", "full", "auto"}));
-        entries.add(new Entry("TOTK_SBS3D_ENGINE", "3D Engine (Depth vs Dual-Camera)",
-                "Depth Reprojection works smoothly at 30-60 fps; Dual-Camera (AFR) renders real L/R cameras on alternating frames with zero disocclusion blur (best at 60 fps)",
-                new String[]{"Depth Reprojection (Default)", "Dual-Camera (AFR Real 3D)"},
-                new String[]{"", "dualcam"}));
+        entries.add(new Entry("TOTK_SBS3D_ENGINE", "3D Engine (Depth / AFR / Same-Tick Dual-Pass)",
+                "Depth Reproj = fastest; Dual-Cam AFR = real L/R alternating frames (best at 60 fps); Same-Tick Dual-Pass = true zero-lag 2x render per tick (higher GPU cost)",
+                new String[]{"Depth Reprojection (Default)", "Dual-Camera AFR (60fps)", "Same-Tick Dual-Pass (True 3D)"},
+                new String[]{"", "dualcam", "dualpass"}));
+        entries.add(new Entry("TOTK_SBS3D_FOVEATION", "3D Foveated Peripheral Optimization",
+                "Cuts outer-edge 3D shader work and softens peripheral edges while keeping center focus sharp (toggleable live in-game)",
+                new String[]{"Off (Default)", "On"},
+                new String[]{"", "1"}));
+        entries.add(new Entry("TOTK_SBS3D_FAR2D", "3D Far-Distance 2D Cutoff (Unreal-Style)",
+                "Flattens distant sky, clouds, and far mountains (> ~80m) to mono 2D and skips sky raymarch for extra FPS & eye comfort",
+                new String[]{"Off (Default)", "On"},
+                new String[]{"", "1"}));
         entries.add(new Entry("TOTK_SBS3D_DEPTH", "3D Depth / Separation",
                 "Default stereo strength (fine-tune live with the in-game slider)",
                 new String[]{"40% (Default)", "20% (Subtle)", "60% (Strong)", "80% (Deep)", "100% (Max)"},

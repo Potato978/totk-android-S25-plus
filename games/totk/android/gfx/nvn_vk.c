@@ -4998,10 +4998,13 @@ uint32_t *vk_record_test_snapshot_allocate(uint32_t value) {
     return bytes;
 }
 #endif
+static int g_retain_ucap = 0;
+void vk_sub_retain_ucap(int retain) { g_retain_ucap = retain ? 1 : 0; }
+void vk_sub_free_ucap(void *capv) { ucap_free((ucap_t *)capv); }
 static void snapshot_ubos_inner(const uint64_t *h, int n, void *capv) {   /* the start of a replay */
     ucap_t *cap = capv;
     snap_reset();
-    if (!snap_on()) { ucap_free(cap); return; }
+    if (!snap_on()) { if (!(g_retain_ucap && capv && cap == capv)) ucap_free(cap); return; }
     if (!cap) {
         /* Avoid a staging copy only if acquiring the replay-owned snapshot arena cannot wait for the GPU.
            Async capture and an unavailable arena retain eager capture before any wait. */
@@ -5038,7 +5041,7 @@ static void snapshot_ubos_inner(const uint64_t *h, int n, void *capv) {   /* the
         g_stat_snap_bytes += sz;
     }
     g_stat_snap_ranges += (uint64_t)g_nsnap;
-    ucap_free(cap);
+    if (!(g_retain_ucap && capv && cap == capv)) ucap_free(cap);
 }
 void mtl_sub_snapshot_ubos_cap(const uint64_t *h, int n, void *capv) { VK_REC_DO(VK_REC_S_SNAPSHOT, snapshot_ubos_inner(h, n, capv)); }
 static int ub_rename_slow(uint64_t addr, uint64_t size, const snap_t *sn, VkDescriptorBufferInfo *out);

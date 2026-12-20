@@ -78,7 +78,7 @@ public final class TotkActivity extends NativeActivity {
     private static native String nativeBootProgress(long[] counts);
     static native void nativeTouchButton(long mask, boolean down);
     static native void nativeTouchStick(int stick, float x, float y);
-    static native void nativeSetSbs3d(int mode, float depthPct, float convPct, int engine);
+    static native void nativeSetSbs3d(int mode, float depthPct, float convPct, int engine, int flags);
     static native void nativeGetSbs3d(float[] out);
     static native void nativeSetExternalSurface(android.view.Surface surface, int displayId);
     private boolean keepRunningUnfocused() {
