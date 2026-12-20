@@ -1,0 +1,46 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uColor;
+layout(set = 0, binding = 1) uniform sampler2D uDepthReversedZ;
+layout(set = 0, binding = 2) uniform sampler2D uNativeHud;
+layout(set = 0, binding = 3, rgba8) uniform writeonly image2D uOutSbs;
+
+layout(push_constant) uniform Push {
+    ivec2 outSize;     // Full SBS dimensions (e.g. 3840x1080)
+    float maxParallax; // Normalized eye horizontal shift (e.g. 0.014)
+    float convergence; // Zero-parallax linear depth plane (e.g. 0.22)
+    float nearZ;
+    float farZ;
+    int   hasHud;
+} pc;
+
+float linearizeReversedZ(float d) {
+    float z = clamp(d, 1e-5, 1.0);
+    return (pc.nearZ * pc.farZ) / (pc.nearZ + z * (pc.farZ - pc.nearZ));
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= pc.outSize.x || gid.y >= pc.outSize.y) return;
+
+    int halfW = pc.outSize.x >> 1;
+    bool isRight = (gid.x >= halfW);
+    int eyeX = isRight ? (gid.x - halfW) : gid.x;
+    float eyeSign = isRight ? 1.0 : -1.0;
+
+    vec2 uv = (vec2(eyeX, gid.y) + 0.5) / vec2(halfW, pc.outSize.y);
+    float rawD = texture(uDepthReversedZ, uv).r;
+    float linD = linearizeReversedZ(rawD);
+    float normD = clamp(linD / max(pc.farZ, 1.0), 0.0, 1.0);
+
+    float shift = (normD - pc.convergence) * pc.maxParallax * eyeSign;
+    vec2 sampleUv = vec2(clamp(uv.x - shift, 0.0, 1.0), uv.y);
+
+    vec4 col = texture(uColor, sampleUv);
+    if (pc.hasHud != 0) {
+        vec4 hud = texture(uNativeHud, uv); // Zero-parallax native UI composition
+        col.rgb = mix(col.rgb, hud.rgb, hud.a);
+    }
+    imageStore(uOutSbs, gid, col);
+}
