@@ -1238,14 +1238,7 @@ static void vma_coalesce_init(void) {
 
 /* Safely unprotects non-exact (non-writeback, non-inflight-GPU) dirty-tracked pages back to RW so the
    Linux kernel merges fragmented pool VMAs back down. Leaves WATCH_EXACT pages and in-flight lag units untouched. */
-static uint64_t vma_coalesce_maybe(uint64_t maps, uint64_t maximum) {
-    vma_coalesce_init();
-    if (!g_vma_coalesce_enabled) return 0;
-    uint64_t effective_max = maximum ? maximum : 65530;
-    if (maps * 100 < effective_max * g_vma_coalesce_percent) return 0;
-    uint64_t now = vma_clock_ns();
-    if (now < g_vma_coalesce_next_ns) return 0;
-
+static void vma_coalesce_run(uint64_t *out_pages, uint64_t *out_runs, uint64_t *out_skipped) {
     uint64_t pages_freed = 0, runs_freed = 0, units_skipped_inflight = 0;
     pthread_mutex_lock(&g_slot_mu);
     int count = atomic_load(&g_nr);
@@ -1340,12 +1333,27 @@ static uint64_t vma_coalesce_maybe(uint64_t maps, uint64_t maximum) {
         }
     }
     pthread_mutex_unlock(&g_slot_mu);
+    if (out_pages) *out_pages = pages_freed;
+    if (out_runs) *out_runs = runs_freed;
+    if (out_skipped) *out_skipped = units_skipped_inflight;
+}
+
+static uint64_t vma_coalesce_maybe(uint64_t maps, uint64_t maximum) {
+    vma_coalesce_init();
+    if (!g_vma_coalesce_enabled) return 0;
+    uint64_t effective_max = maximum ? maximum : 65530;
+    if (maps * 100 < effective_max * g_vma_coalesce_percent) return 0;
+    uint64_t now = vma_clock_ns();
+    if (now < g_vma_coalesce_next_ns) return 0;
+
+    uint64_t pages_freed = 0, runs_freed = 0, units_skipped_inflight = 0;
+    vma_coalesce_run(&pages_freed, &runs_freed, &units_skipped_inflight);
 
     /* Outside g_slot_mu: re-sample & log VMA class breakdown so we can see tracked vs driver VMAs. */
     nvn_dirty_lag_vma_report();
     uint64_t after_maps = atomic_load(&g_vma_count);
     long long freed_maps = (long long)maps - (long long)after_maps;
-    unsigned cooldown_s = freed_maps >= 256 ? 30u : 120u;
+    unsigned cooldown_s = (freed_maps >= 256 && after_maps * 100 >= effective_max * 75) ? 15u : (freed_maps >= 256 ? 30u : (after_maps * 100 >= effective_max * 80 ? 60u : 120u));
     g_vma_coalesce_next_ns = vma_clock_ns() + (uint64_t)cooldown_s * 1000000000ULL;
     LOG("[vma-coalesce] maps %llu -> %llu (freed %lld, threshold %u%% of %llu), unprotected %llu pages in %llu runs (skipped %llu inflight lag units), next_cooldown=%us",
         (unsigned long long)maps, (unsigned long long)after_maps, freed_maps,
@@ -1353,6 +1361,32 @@ static uint64_t vma_coalesce_maybe(uint64_t maps, uint64_t maximum) {
         (unsigned long long)pages_freed, (unsigned long long)runs_freed,
         (unsigned long long)units_skipped_inflight, cooldown_s);
     return after_maps;
+}
+
+void nvn_dirty_vma_flush_now(uint64_t out[4]) {
+    uint64_t before = vma_read("/proc/self/maps", 1);
+    uint64_t maximum = vma_read("/proc/sys/vm/max_map_count", 0);
+    uint64_t effective_max = maximum ? maximum : 65530;
+    uint64_t pages_freed = 0, runs_freed = 0, units_skipped = 0;
+    vma_coalesce_run(&pages_freed, &runs_freed, &units_skipped);
+    nvn_dirty_lag_vma_report();
+    uint64_t after = atomic_load(&g_vma_count);
+    if (!after) after = vma_read("/proc/self/maps", 1);
+    if (g_map_warn_enabled) map_warn_sample(after, maximum);
+    LOG("[vma-flush-now] manual cleanup: maps %llu -> %llu / %llu (freed %lld), unprotected %llu pages in %llu runs (skipped %llu inflight)",
+        (unsigned long long)before, (unsigned long long)after, (unsigned long long)effective_max,
+        (long long)before - (long long)after,
+        (unsigned long long)pages_freed, (unsigned long long)runs_freed, (unsigned long long)units_skipped);
+    if (out) {
+        out[0] = before;
+        out[1] = after;
+        out[2] = effective_max;
+        out[3] = pages_freed;
+    }
+}
+#else
+void nvn_dirty_vma_flush_now(uint64_t out[4]) {
+    if (out) memset(out, 0, 4 * sizeof *out);
 }
 #endif
 

@@ -34,6 +34,8 @@ public final class TotkActivity extends NativeActivity {
     private Sbs3dOverlay sbs3dOverlay;
     private XrDisplayBridge xrBridge;
     private boolean sbsThumbLDown, sbsThumbRDown;
+    private boolean vmaL1Down, vmaR1Down, vmaSelectDown;
+    private final java.util.concurrent.atomic.AtomicBoolean vmaFlushing = new java.util.concurrent.atomic.AtomicBoolean(false);
     private GameDisplaySleep displaySleep;
     private boolean displayPaused, pauseSavesFlushed;
     private volatile boolean callPaused;
@@ -80,6 +82,7 @@ public final class TotkActivity extends NativeActivity {
     static native void nativeTouchStick(int stick, float x, float y);
     static native void nativeSetSbs3d(int mode, float depthPct, float convPct, int engine, int flags);
     static native void nativeGetSbs3d(float[] out);
+    static native void nativeFlushVmaMaps(long[] out);
     static native void nativeSetExternalSurface(android.view.Surface surface, int displayId);
     private boolean keepRunningUnfocused() {
         try {
@@ -520,15 +523,48 @@ public final class TotkActivity extends NativeActivity {
         super.onDestroy();
     }
 
+    void triggerVmaFlush() {
+        if (!vmaFlushing.compareAndSet(false, true)) return;
+        new Thread(() -> {
+            long[] stats = new long[4];
+            try {
+                nativeFlushVmaMaps(stats);
+            } catch (Throwable t) {
+                Log.w("TotkGame", "nativeFlushVmaMaps failed", t);
+            } finally {
+                vmaFlushing.set(false);
+            }
+            long before = stats[0], after = stats[1], max = stats[2] > 0 ? stats[2] : 65530L;
+            long freed = before - after;
+            final String msg = freed > 0
+                    ? String.format(java.util.Locale.US, "Map Memory Cleaned: %,d -> %,d / %,d (-%,d)", before, after, max, freed)
+                    : String.format(java.util.Locale.US, "Map Memory: %,d / %,d (already clean)", after > 0 ? after : before, max);
+            runOnUiThread(() -> {
+                if (!isFinishing() && !isDestroyed()) {
+                    android.widget.Toast.makeText(TotkActivity.this, msg, android.widget.Toast.LENGTH_LONG).show();
+                }
+            });
+        }, "totk-vma-flush").start();
+    }
+
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
-        if (sbs3dOverlay != null && event != null) {
+        if (event != null) {
             int code = event.getKeyCode();
-            if (code == KeyEvent.KEYCODE_BUTTON_THUMBL || code == KeyEvent.KEYCODE_BUTTON_THUMBR) {
-                boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
+            boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
+            if (sbs3dOverlay != null && (code == KeyEvent.KEYCODE_BUTTON_THUMBL || code == KeyEvent.KEYCODE_BUTTON_THUMBR)) {
                 if (code == KeyEvent.KEYCODE_BUTTON_THUMBL) sbsThumbLDown = down;
                 if (code == KeyEvent.KEYCODE_BUTTON_THUMBR) sbsThumbRDown = down;
                 if (down && event.getRepeatCount() == 0 && sbsThumbLDown && sbsThumbRDown) {
                     runOnUiThread(() -> { if (sbs3dOverlay != null) sbs3dOverlay.toggleDialog(); });
+                    return true;
+                }
+            }
+            if (code == KeyEvent.KEYCODE_BUTTON_L1 || code == KeyEvent.KEYCODE_BUTTON_R1 || code == KeyEvent.KEYCODE_BUTTON_SELECT) {
+                if (code == KeyEvent.KEYCODE_BUTTON_L1) vmaL1Down = down;
+                if (code == KeyEvent.KEYCODE_BUTTON_R1) vmaR1Down = down;
+                if (code == KeyEvent.KEYCODE_BUTTON_SELECT) vmaSelectDown = down;
+                if (down && event.getRepeatCount() == 0 && vmaL1Down && vmaR1Down && vmaSelectDown) {
+                    triggerVmaFlush();
                     return true;
                 }
             }

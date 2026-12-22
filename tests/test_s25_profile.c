@@ -18,7 +18,7 @@ static void clear_all(void) {
         "TOTK_ORYON_BG_PIN", "TOTK_SEED_PREFETCH", "TOTK_ROMFS_RECLAIM",
         "TOTK_AUDIO_SLEW", "TOTK_XLATE_WORKERS",
         "TOTK_VK_SPLIT_PASS_DRAWS", "TOTK_FRAME_RATE_HINT", "TOTK_FRAME_RATE_HINT_HZ",
-        "TOTK_MAP_WARN"
+        "TOTK_MAP_WARN", "TOTK_DIRTY_UNIT_KB", "TOTK_ALIAS_KEEP_RW", "TOTK_VMA_COALESCE_PERCENT"
     };
     for (size_t i = 0; i < sizeof keys / sizeof *keys; i++) unsetenv(keys[i]);
 }
@@ -33,8 +33,11 @@ int main(void) {
 
     clear_all();
     setenv("TOTK_FPS60", "1", 1);
-    assert(totk_s25_profile_apply_for("SM8750", "SM-S936U") == 27);
+    assert(totk_s25_profile_apply_for("SM8750", "SM-S936U") == 30);
     assert(!strcmp(getenv("TOTK_MAP_WARN"), "1"));
+    assert(!strcmp(getenv("TOTK_DIRTY_UNIT_KB"), "256"));
+    assert(!strcmp(getenv("TOTK_ALIAS_KEEP_RW"), "1"));
+    assert(!strcmp(getenv("TOTK_VMA_COALESCE_PERCENT"), "60"));
     assert(!strcmp(getenv("TOTK_ADPF"), "full"));
     assert(!strcmp(getenv("TOTK_VK_SPLIT_PASS_DRAWS"), "512"));
     assert(!strcmp(getenv("TOTK_VK_NAN_MINMAX"), "1"));
@@ -57,13 +60,13 @@ int main(void) {
 
     clear_all();
     setenv("TOTK_VK_NAN_MINMAX", "0", 1);
-    assert(totk_s25_profile_apply_for("SM8750", "SM-S936U") == 26);
+    assert(totk_s25_profile_apply_for("SM8750", "SM-S936U") == 29);
     assert(!strcmp(getenv("TOTK_VK_NAN_MINMAX"), "0"));
 
     clear_all();
     setenv("TOTK_FPS60", "0", 1);
     setenv("TOTK_FRAMEGEN", "locked", 1);
-    assert(totk_s25_profile_apply_for("SM8750", "SM-S936U") == 24);
+    assert(totk_s25_profile_apply_for("SM8750", "SM-S936U") == 27);
     assert(getenv("TOTK_VK_SPLIT_PASS_DRAWS") == NULL);
     assert(getenv("TOTK_FRAME_RATE_HINT") == NULL);
     assert(!strcmp(getenv("TOTK_ADPF_GPU"), "1"));

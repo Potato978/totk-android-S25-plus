@@ -222,6 +222,9 @@ final class Sbs3dOverlay {
 
     private void updatePillStyle() {
         if (pillButton == null) return;
+        boolean glassesPresent = xrBridge != null
+                && (xrBridge.isAttached() || xrBridge.isXrealAirConnected() || xrBridge.findExternalDisplay() != null);
+        pillButton.setVisibility(glassesPresent ? View.VISIBLE : View.GONE);
         boolean on = mode != MODE_OFF;
         boolean xr = xrBridge != null && xrBridge.isAttached();
         String lbl;
@@ -268,6 +271,7 @@ final class Sbs3dOverlay {
     }
 
     void onXrAttachChanged(boolean attached, int w, int h, boolean isXrealAir) {
+        updatePillStyle();
         if (xrBridge == null || !xrBridge.isAutoMode()) return;
         if (attached) {
             if (!autoSwitchedForXr) {
@@ -609,7 +613,7 @@ final class Sbs3dOverlay {
         hudVal.setText(initHudDepth == 0 ? "Flat" : ("+" + initHudDepth));
 
         TextView note = new TextView(activity);
-        note.setText("Tip: Long-press the 3D pill to quick-toggle On/Off, or press L3+R3 on controller.");
+        note.setText("Tip: L3+R3 opens this menu anytime. Press L+R+Minus on controller to clean map memory.");
         note.setTextColor(0xFF78909C);
         note.setTextSize(10.5f);
         note.setPadding(0, px(10), 0, px(8));
@@ -635,7 +639,16 @@ final class Sbs3dOverlay {
             dialogRefreshHook.run();
             applyLive(true);
         });
-        actions.addView(resetBtn);
+        TextView cleanMapBtn = makeActionBtn("Clean Map Mem", 0xFF1B5E20, Color.WHITE);
+        cleanMapBtn.setOnClickListener(v -> {
+            if (activity instanceof TotkActivity) ((TotkActivity) activity).triggerVmaFlush();
+        });
+        actions.addView(cleanMapBtn);
+
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rlp.leftMargin = px(8);
+        actions.addView(resetBtn, rlp);
 
         TextView closeBtn = makeActionBtn("Done", 0xFF00838F, Color.WHITE);
         LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(

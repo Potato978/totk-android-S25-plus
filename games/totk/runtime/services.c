@@ -105,11 +105,37 @@ static uint8_t *reserve_fixed(uint64_t at,uint64_t size){
 }
 static void release_reserved(uint8_t *p,uint64_t size){munmap(p,size);}
 #endif
+#if !defined(__APPLE__)
+/* Keep the entire alias reservation PROT_READ|PROT_WRITE on Linux/Android when TOTK_ALIAS_KEEP_RW=1 so
+   UnmapPhysicalMemory/MapPhysicalMemory never punches PROT_NONE holes (which checkerboard /proc/self/maps
+   toward vm.max_map_count during long exploration). Physical RAM is still freed immediately via MADV_REMOVE. */
+static int alias_keep_rw(void){
+ static int on=-1;
+ if(on<0){const char *e=getenv("TOTK_ALIAS_KEEP_RW");on=e&&!strcmp(e,"1");}
+ return on;
+}
+static int decommit_keep_rw_run(uint64_t addr,uint64_t len){
+ if(!len)return 1;
+ if(madvise((void *)addr,(size_t)len,MADV_REMOVE)){
+  if(errno==EACCES){
+   if(runtime_mprotect((void *)addr,(size_t)len,PROT_READ|PROT_WRITE,NVN_DIRTY_MP_VM_DECOMMIT)){
+    fprintf(stderr,"[totk] decommit %#llx+%#llx: mprotect: %s\n",(unsigned long long)addr,(unsigned long long)len,strerror(errno));
+    return 0;
+   }
+   if(!madvise((void *)addr,(size_t)len,MADV_REMOVE))return 1;
+  }
+  static int said;if(!said++)fprintf(stderr,"[totk] MADV_REMOVE refused (%s): freed guest pages are zeroed instead\n",strerror(errno));
+  memset((void *)addr,0,(size_t)len);
+ }
+ return 1;
+}
+#endif
 /* Hand a 16 KiB unit of the alias region back to the system: its next use reads zeros. */
 static int decommit_unit(uint64_t page){
 #if defined(__APPLE__)
  return mmap((void *)page,0x4000,PROT_NONE,MAP_FIXED|MAP_PRIVATE|MAP_ANON,-1,0)==(void *)page;
 #else
+ if(alias_keep_rw())return decommit_keep_rw_run(page,0x4000);
  /* Older kernels (Android's 5.x GKI) refuse MADV_REMOVE without write access (EACCES), so the unit is made writable
     first. If the kernel still refuses, zeroing the unit keeps the "reads zeros" contract (it just stays resident). */
  if(runtime_mprotect((void *)page,0x4000,PROT_READ|PROT_WRITE,NVN_DIRTY_MP_VM_DECOMMIT)){fprintf(stderr,"[totk] decommit %#llx: mprotect: %s\n",(unsigned long long)page,strerror(errno));return 0;}
@@ -167,7 +193,19 @@ static void memory_init(void) {
  }
 #endif
  heap=low_space+HEAP_OFF;
- fprintf(stderr,"[totk] guest layout: alias %#llx+%#llx stack %#llx+%#llx heap %#llx (cap %#llx)\n",(unsigned long long)ALIAS_START,ALIAS_SIZE,(unsigned long long)STACK_START,STACK_SIZE,(unsigned long long)(uintptr_t)heap,HEAP_CAP);
+#if !defined(__APPLE__)
+ if(alias_keep_rw()){
+  if(runtime_mprotect(alias_space,ALIAS_SIZE,PROT_READ|PROT_WRITE,NVN_DIRTY_MP_VM_COMMIT))
+   runtime_fail("enable keep-rw alias region");
+ }
+#endif
+ fprintf(stderr,"[totk] guest layout: alias %#llx+%#llx stack %#llx+%#llx heap %#llx (cap %#llx)%s\n",(unsigned long long)ALIAS_START,ALIAS_SIZE,(unsigned long long)STACK_START,STACK_SIZE,(unsigned long long)(uintptr_t)heap,HEAP_CAP,
+#if !defined(__APPLE__)
+  alias_keep_rw()?" [alias-keep-rw]":""
+#else
+  ""
+#endif
+ );
 }
 /* Scoped stack moves: independent host backing, copy back on unmap.
  * Logical accounting is 4 KiB; Darwin protections are rounded to 16 KiB.
@@ -224,11 +262,31 @@ static uint64_t alias_map(int unmap,uint64_t addr,uint64_t size){
   for(unsigned i=0;i<nstack_maps;i++)if(overlaps(addr,size,stack_maps[i].src,stack_maps[i].size)){pthread_mutex_unlock(&memory_lock);return 0xdc01;}
   uint64_t released=0;for(unsigned i=0;i<count;i++)if(alias_pages[first+i]){alias_pages[first+i]=0;alias_stale[first+i]=1;released+=4096;}alias_bytes-=released;
   uint64_t low=addr&~0x3fffULL,high=(addr+size+0x3fff)&~0x3fffULL;
+#if !defined(__APPLE__)
+  if(alias_keep_rw()){
+   uint64_t run_start=0,run_len=0;
+   for(uint64_t page=low;page<high;page+=0x4000){
+    unsigned p=(unsigned)((page-start)/4096);
+    if(!alias_pages[p]&&!alias_pages[p+1]&&!alias_pages[p+2]&&!alias_pages[p+3]){
+     if(!run_len)run_start=page;
+     run_len+=0x4000;
+     memset(alias_stale+p,0,4);
+    }else if(run_len){
+     if(!decommit_keep_rw_run(run_start,run_len))runtime_fail("decommit physical alias run");
+     run_len=0;
+    }
+   }
+   if(run_len&&!decommit_keep_rw_run(run_start,run_len))runtime_fail("decommit physical alias run");
+  }else
+#endif
   for(uint64_t page=low;page<high;page+=0x4000){unsigned p=(unsigned)((page-start)/4096);if(!alias_pages[p]&&!alias_pages[p+1]&&!alias_pages[p+2]&&!alias_pages[p+3]){
    if(!decommit_unit(page))runtime_fail("decommit physical alias page");
    memset(alias_stale+p,0,4);}}
  }else if(fresh){
   uint64_t low=addr&~0x3fffULL,high=(addr+size+0x3fff)&~0x3fffULL;
+#if !defined(__APPLE__)
+  if(!alias_keep_rw())
+#endif
   if(runtime_mprotect((void *)low,high-low,PROT_READ|PROT_WRITE,NVN_DIRTY_MP_VM_COMMIT))runtime_fail("commit physical alias pages");
   for(unsigned i=0;i<count;i++)if(!alias_pages[first+i]){   /* new pages only: zero-filled like fresh pool pages */
    if(alias_stale[first+i]){memset((void *)(addr+(uint64_t)i*4096),0,4096);alias_stale[first+i]=0;}

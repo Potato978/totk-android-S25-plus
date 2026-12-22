@@ -65,6 +65,7 @@ void nvn_dirty_lag_vma_stats(uint64_t values[5]); /* last sampled maps/max, acti
 void nvn_dirty_lag_vma_scan_stats(uint64_t values[4], int reset);
 /* Synchronous allocation-bounded classification: explicit diagnostics/worker only, never frame/fault/guard paths. */
 void nvn_dirty_lag_vma_report(void);
+void nvn_dirty_vma_flush_now(uint64_t out[4]); /* manual coalesce: [before, after, max, pages] */
 #ifdef TOTK_VK_TESTS
 void nvn_dirty_lag_test_vma_limit(uint64_t limit);
 void nvn_dirty_lag_test_vma_sample(uint64_t maps, uint64_t maximum); /* serialized with background samples */

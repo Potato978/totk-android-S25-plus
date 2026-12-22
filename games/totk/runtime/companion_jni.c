@@ -223,6 +223,18 @@ static void native_get_sbs3d(JNIEnv *env, jclass cls, jfloatArray out) {
     if (n > 0) (*env)->SetFloatArrayRegion(env, out, 0, n, vals);
 }
 
+__attribute__((weak)) extern void nvn_dirty_vma_flush_now(uint64_t out[4]);
+static void native_flush_vma_maps(JNIEnv *env, jclass cls, jlongArray out) {
+    (void)cls;
+    uint64_t stats[4] = {0, 0, 65530, 0};
+    if (nvn_dirty_vma_flush_now) nvn_dirty_vma_flush_now(stats);
+    if (!out) return;
+    jsize len = (*env)->GetArrayLength(env, out);
+    jlong vals[4] = {(jlong)stats[0], (jlong)stats[1], (jlong)stats[2], (jlong)stats[3]};
+    jsize n = len < 4 ? len : 4;
+    if (n > 0) (*env)->SetLongArrayRegion(env, out, 0, n, vals);
+}
+
 __attribute__((visibility("default"))) jint JNI_OnLoad(JavaVM *vm, void *reserved) {
     (void)reserved;
     JNIEnv *env;
@@ -264,6 +276,7 @@ __attribute__((visibility("default"))) jint JNI_OnLoad(JavaVM *vm, void *reserve
             {"nativeTouchStick", "(IFF)V", (void *)runtime_android_touch_stick},
             {"nativeSetSbs3d", "(IFFII)V", (void *)native_set_sbs3d},
             {"nativeGetSbs3d", "([F)V", (void *)native_get_sbs3d},
+            {"nativeFlushVmaMaps", "([J)V", (void *)native_flush_vma_maps},
             {"nativeSetExternalSurface", "(Landroid/view/Surface;I)V", (void *)runtime_android_external_surface},
         };
         if ((*env)->RegisterNatives(env,cls,present_methods,sizeof present_methods/sizeof *present_methods)) {
