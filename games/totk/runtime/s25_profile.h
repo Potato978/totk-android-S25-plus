@@ -113,7 +113,7 @@ static inline int totk_s25_profile_apply_for(const char *soc, const char *model)
     count += totk_s25_set_default("TOTK_AUDIO_SLEW", "1", applied, sizeof applied, &used);
     count += totk_s25_set_default("TOTK_XLATE_WORKERS", "2", applied, sizeof applied, &used);
     count += totk_s25_set_default("TOTK_MAP_WARN", "1", applied, sizeof applied, &used);
-    count += totk_s25_set_default("TOTK_DIRTY_UNIT_KB", "256", applied, sizeof applied, &used);
+    count += totk_s25_set_default("TOTK_VK_STAGING_RETAIN_MB", "24", applied, sizeof applied, &used);
     count += totk_s25_set_default("TOTK_ALIAS_KEEP_RW", "1", applied, sizeof applied, &used);
     count += totk_s25_set_default("TOTK_VMA_COALESCE_PERCENT", "60", applied, sizeof applied, &used);
     if (!fg) {

@@ -121,7 +121,7 @@ int vk_mem_alloc(const VkMemoryRequirements *req, VkMemoryPropertyFlags want, vk
     for (int pass = 0; pass < 2; pass++) {
         for (int bi = 0; bi < g_nblocks; bi++) {
             block_t *b = &g_blocks[bi];
-            if (b->type != (uint32_t)type) continue;
+            if (!b->mem || b->type != (uint32_t)type) continue;
             for (int i = 0; i < b->nfree; i++) {
                 VkDeviceSize at = (b->free[i].off + align - 1) / align * align, end = b->free[i].off + b->free[i].size;
                 if (at + req->size > end) continue;
@@ -139,8 +139,14 @@ int vk_mem_alloc(const VkMemoryRequirements *req, VkMemoryPropertyFlags want, vk
         VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = BLOCK_SIZE, .memoryTypeIndex = (uint32_t)type};
         VkDeviceMemory m;
         if ((g_mem_failure = vk_memory_allocate(&mai, &m, VK_MEMORY_IMAGE_BLOCK))) break;
-        int bi = g_nblocks++;
-        g_blocks = realloc(g_blocks, (size_t)g_nblocks * sizeof *g_blocks);
+        int bi = -1;
+        for (int i = 0; i < g_nblocks; i++) {
+            if (!g_blocks[i].mem) { bi = i; break; }
+        }
+        if (bi < 0) {
+            bi = g_nblocks++;
+            g_blocks = realloc(g_blocks, (size_t)g_nblocks * sizeof *g_blocks);
+        }
         block_t *b = &g_blocks[bi]; memset(b, 0, sizeof *b); b->mem = m; b->type = (uint32_t)type;
         block_free_insert(b, 0, BLOCK_SIZE);
         g_mem_block_bytes += BLOCK_SIZE;
@@ -152,9 +158,28 @@ void vk_mem_free(vk_alloc *a) {
     if (!a->mem) return;
     if (a->block < 0) { vk_memory_release(a->mem, VK_MEMORY_IMAGE_DEDICATED); pthread_mutex_lock(&g_mem_mu); g_mem_dedicated_bytes -= a->size; pthread_mutex_unlock(&g_mem_mu); }
     else {
+        VkDeviceMemory drop_mem = VK_NULL_HANDLE;
         pthread_mutex_lock(&g_mem_mu);
         block_t *b = &g_blocks[a->block]; block_free_insert(b, a->off, a->size); b->used -= a->size;
+        if (b->used == 0 && b->mem) {
+            int empty_same_type = 0;
+            for (int i = 0; i < g_nblocks; i++) {
+                if (g_blocks[i].mem && g_blocks[i].type == b->type && g_blocks[i].used == 0)
+                    empty_same_type++;
+            }
+            /* Keep up to 2 empty 64 MiB blocks (128 MiB) per memory type warm for reuse;
+             * release excess empty blocks back to Vulkan/Android to prevent LMKD OOM kills. */
+            if (empty_same_type > 2) {
+                drop_mem = b->mem;
+                b->mem = VK_NULL_HANDLE;
+                free(b->free);
+                b->free = NULL;
+                b->nfree = b->capfree = 0;
+                g_mem_block_bytes -= BLOCK_SIZE;
+            }
+        }
         pthread_mutex_unlock(&g_mem_mu);
+        if (drop_mem) vk_memory_release(drop_mem, VK_MEMORY_IMAGE_BLOCK);
     }
     memset(a, 0, sizeof *a);
 }
